@@ -67,6 +67,12 @@ pub shareable service Plot {
     fn begin(plan: Vec<Strike>, max_calls: u64)
     /// Records a call that can be attacked with `moves`, and says what to do with it.
     fn order(op: str, moves: Moves) -> Order
+    /// Like `order`, for a question whose answer can't change during a run, such as the value of an
+    /// environment variable. Only the first call to `op` can be attacked, and later ones are given
+    /// the same order.
+    fn order_once(op: str, moves: Moves) -> Order
+    /// The attack that hit the first call to `op`, if one did. `.None` after `truce`.
+    fn settled(op: str) -> Option<Strike>
     /// Stops recording and attacking for the rest of the run.
     fn truce()
     /// Every call since `begin`, in order.
@@ -89,21 +95,24 @@ pub layer Plot.Live: Plot {
         }
     }
     fn order(op: str, moves: Moves) -> Order {
+        state.with_mutex { s => if s.truce { .Pass } else { next_order(mut s, op, moves) } }
+    }
+    fn order_once(op: str, moves: Moves) -> Order {
         state.with_mutex { s =>
             if s.truce { return .Pass }
-            let at = s.calls.len() + 1
-            // A run this long is stuck, usually in a retry loop with no limit.
-            assert at <= s.max_calls
-            let order: Order = .Pass
-            let hit: Option<Strike> = .None
-            for p in s.plan {
-                if p.at == at && (try order_for(p, moves)) is .Ok(o) {
-                    order = o
-                    hit = .Some(p.clone())
-                }
+            for c in s.calls {
+                if c.op != op { continue }
+                let hit = c.hit.clone()
+                let _ = next_order(mut s, op, Moves {})
+                return if hit is .Some(p) && (try order_for(p, moves)) is .Ok(o) { o } else { .Pass }
             }
-            s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit })
-            order
+            next_order(mut s, op, moves)
+        }
+    }
+    fn settled(op: str) -> Option<Strike> {
+        state.with_mutex { s =>
+            if s.truce { return .None }
+            for c in s.calls { if c.op == op { break c.hit.clone() } } else { .None }
         }
     }
     fn truce() { state.with_mutex { s => s.truce = true } }
@@ -111,6 +120,23 @@ pub layer Plot.Live: Plot {
     fn plan() -> str {
         state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }
     }
+}
+
+/// Records the next call, and answers what the plan has in store for it.
+priv fn next_order(mut s: PlotState, op: str, moves: Moves) -> Order {
+    let at = s.calls.len() + 1
+    // A run this long is stuck, usually in a retry loop with no limit.
+    assert at <= s.max_calls
+    let order: Order = .Pass
+    let hit: Option<Strike> = .None
+    for p in s.plan {
+        if p.at == at && (try order_for(p, moves)) is .Ok(o) {
+            order = o
+            hit = .Some(p.clone())
+        }
+    }
+    s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit })
+    order
 }
 
 /// The order that carries out `p` on a call open to `moves`. Fails when `moves` doesn't list it.

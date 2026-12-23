@@ -1,0 +1,149 @@
+/// The ready-made rivals, over fakes only: a lie about a real program would really have run it.
+namespace crip
+
+@derive(Copy, EnvRival, ProcessRival)
+priv struct Foe {}
+
+priv fn one(at: u64, attack: Attack, fault: str) -> Vec<Strike> { [Strike { at, attack, fault: fault.clone() }] }
+
+// --- Env
+
+test "a twisted variable stays unset however it is read, and leaves the others alone" {
+    provide { Plot.Live, std.sys.Env.Test, Foe.Env } {
+        std.sys.Env.Test.set("HOME", "/me")
+        std.sys.Env.Test.set("USER", "me")
+        Plot.begin(one(1, .Twist, "unset"), 100)
+        assert std.sys.Env.var("HOME") is .None
+        assert std.sys.Env.var("HOME") is .None
+        assert std.sys.Env.var_bytes("HOME") is .None
+        assert std.sys.Env.var("USER") == .Some("me")
+        assert std.sys.Env.vars_bytes().len() == 1
+        Plot.truce()
+        assert std.sys.Env.var("HOME") == .Some("/me")
+        assert std.sys.Env.vars_bytes().len() == 2
+    }
+}
+
+test "a twisted variable can be set but empty" {
+    provide { Plot.Live, std.sys.Env.Test, Foe.Env } {
+        std.sys.Env.Test.set("HOME", "/me")
+        Plot.begin(one(1, .Twist, "empty"), 100)
+        assert std.sys.Env.var_bytes("HOME") is .Some(v) && v.len() == 0
+        assert std.sys.Env.var("HOME") == .Some("")
+        assert std.sys.Env.vars_bytes()[0].value.len() == 0
+    }
+}
+
+test "a variable read twice is attacked once" {
+    provide { Plot.Live } {
+        let r = crip.assault("twice", .{}) {
+            provide { std.sys.Env.Test, Foe.Env } {
+                std.sys.Env.Test.set("HOME", "/me")
+                if std.sys.Env.var("HOME") == std.sys.Env.var("HOME") { .None } else { .Some("it changed") }
+            }
+        }
+        r.assert_survived()
+        assert (r.calls, r.attacks) == (2, 2)
+    }
+}
+
+test "arguments and the host name pass through" {
+    provide { Plot.Live, std.sys.Env.Test, Foe.Env } {
+        std.sys.Env.Test.push_arg("go")
+        Plot.begin([], 100)
+        assert std.sys.Env.arg(0) == .Some("go")
+        assert std.sys.Env.arg_bytes(1) is .None
+        assert std.sys.Env.arg0_bytes() is .None
+        assert std.sys.Env.hostname()? == "test-host"
+        assert Plot.calls().is_empty()
+    }
+}
+
+// --- Process
+
+priv shareable service Ran {
+    fn count() -> u64
+}
+
+/// Runs nothing, and counts how often it was asked to.
+priv layer Host: std.sys.Process, Ran {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    fn count() -> u64 { n.with_mutex { x => x } }
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        n.with_mutex { x => x = x + 1 }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "done", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/me" }
+    fn pid() -> u32 { 7 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// How one run of `cmd` ended under one attack, and how often the program ran.
+priv fn run_under(attack: Attack, fault: str, cmd: std.sys.Command) -> str needs { Plot, Ran, std.sys.Process } {
+    Plot.begin(one(1, attack, fault), 100)
+    let before = Ran.count()
+    let said = try {
+        let o = std.sys.Process.run_status(cmd)?
+        "${o.status} ${o.stdout}"
+    } catch { std.sys.IoError { kind, path } => "$path: $kind" }
+    "$said, ran ${Ran.count() - before}"
+}
+
+test "a program that can't start never runs, and one that ran is never called missing" {
+    provide { Plot.Live, Host, Foe.Process } {
+        let cmd = std.sys.command("git")
+        assert run_under(.Refuse, "NotFound", cmd) == "git: No such file or directory, ran 0"
+        assert run_under(.Refuse, "Denied", cmd) == "git: Permission denied, ran 0"
+        assert run_under(.Refuse, "EMFILE", cmd) == "git: Too many open files, ran 0"
+        assert run_under(.Lie, "NotFound", cmd) == "code(0) done, ran 1"
+    }
+}
+
+test "a program that ran can lose its output, and its time limit if it has one" {
+    provide { Plot.Live, Host, Foe.Process } {
+        let cmd = std.sys.command("git")
+        assert run_under(.Lie, "EIO", cmd) == "git: Input/output error, ran 1"
+        assert run_under(.Lie, "TimedOut", cmd) == "code(0) done, ran 1"
+        cmd.timeout_ns = 5
+        assert run_under(.Lie, "TimedOut", cmd) == "git: Operation timed out, ran 1"
+    }
+}
+
+test "a program can give up having done nothing, or be killed having done everything" {
+    provide { Plot.Live, Host, Foe.Process } {
+        let cmd = std.sys.command("git")
+        assert run_under(.Twist, "exit_1", cmd) == "code(1) , ran 0"
+        assert run_under(.Twist, "killed", cmd) == "signal(9) done, ran 1"
+    }
+}
+
+test "ignoring a program's exit status is caught" {
+    provide { Plot.Live } {
+        let r = crip.assault("commit", .{}) {
+            provide { Host, Foe.Process } {
+                let said_ok = try { let _ = std.sys.Process.run_status(std.sys.command("git"))?; true } catch { std.sys.IoError { .. } => false }
+                if said_ok && Ran.count() == 0 { .Some("nothing was committed") } else { .None }
+            }
+        }
+        assert [crip.plan_text(f.plan) for f in r.findings] == ["1:twist:exit_1"]
+        assert (r.calls, r.attacks) == (1, 6)
+    }
+}
+
+test "a signalled process can be gone or someone else's" {
+    provide { Plot.Live, Host, Foe.Process } {
+        for name in ["ESRCH", "EPERM"] {
+            Plot.begin(one(1, .Refuse, name), 100)
+            let code = try { std.sys.Process.kill(9, 15)?; 0 } catch { std.os.Errno { code } => code }
+            assert code == (if name == "ESRCH" { std.os.ESRCH } else { std.os.EPERM })
+        }
+        Plot.begin(one(1, .Refuse, "NotFound"), 100)
+        assert (try std.sys.Process.self_path()) is .Err(_)
+        Plot.begin([], 100)
+        std.sys.Process.kill(9, 15)?
+        assert std.sys.Process.self_path()? == "/bin/me"
+        assert std.sys.Process.pid() == 7
+    }
+}

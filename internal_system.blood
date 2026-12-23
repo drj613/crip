@@ -1,0 +1,112 @@
+/// Called by the layers `crip.EnvRival` and its siblings generate. Not for direct use.
+///
+/// Each list of errors here holds only what the real service can answer at that point, so a rule
+/// broken by one is always worth fixing.
+namespace crip
+
+/// `"NotFound,Denied"` as a list.
+priv fn names(list: str) -> Vec<str> { if list.is_empty() { [] } else { list.split(",") } }
+
+/// Asks about a call whose errors are the comma-separated names in `refuse` and `lie`.
+pub fn crip.internal.io_order(op: str, refuse: str, lie: str) -> Order needs { Plot } {
+    Plot.order(op, Moves { refuse: names(refuse), lie: names(lie) })
+}
+
+/// The `IoError` at position `fault` of `list`, blaming `path`.
+pub fn crip.internal.io_fault(list: str, fault: u64, path: str) -> std.sys.IoError {
+    let name = names(list)[fault]
+    let kind: std.sys.IoKind = match name {
+        "NotFound" => .NotFound,
+        "Denied" => .Denied,
+        "Exists" => .Exists,
+        "NotDir" => .NotDir,
+        "IsDir" => .IsDir,
+        "NotEmpty" => .NotEmpty,
+        "Invalid" => .Invalid,
+        "TimedOut" => .TimedOut,
+        "BrokenPipe" => .BrokenPipe,
+        "UnexpectedEof" => .UnexpectedEof,
+        "WouldBlock" => .WouldBlock,
+        _ => .Other { code: errno(name) },
+    }
+    std.sys.io(kind, path)
+}
+
+/// The `Errno` at position `fault` of `list`.
+pub fn crip.internal.errno_fault(list: str, fault: u64) -> std.os.Errno {
+    std.os.Errno { code: errno(names(list)[fault]) }
+}
+
+priv fn errno(name: str) -> i32 {
+    match name {
+        "EIO" => std.os.EIO,
+        "EMFILE" => std.os.EMFILE,
+        "ENOSPC" => std.os.ENOSPC,
+        "EPERM" => std.os.EPERM,
+        "ESRCH" => std.os.ESRCH,
+        // A name missing from this list is a mistake in crip, and every one is tried by its tests.
+        _ => { assert false; 0 },
+    }
+}
+
+// --- Env
+
+/// Both ways of reading a variable share one label, so they can't disagree about it.
+priv fn env_label(name: str) -> str { "Env.var($name)" }
+
+pub fn crip.internal.env_order(name: str) -> Order needs { Plot } {
+    Plot.order_once(env_label(name), Moves { twist: ["unset", "empty"] })
+}
+
+pub fn crip.internal.env_text(twist: u64) -> Option<str> { if twist == 0 { .None } else { .Some("") } }
+pub fn crip.internal.env_raw(twist: u64) -> Option<std.bytes.Bytes> {
+    if twist == 0 { .None } else { .Some(std.bytes.Bytes.new()) }
+}
+
+/// Lists the variables as `var` has been answering them.
+pub fn crip.internal.env_entries(entries: Vec<std.sys.EnvEntryBytes>) -> Vec<std.sys.EnvEntryBytes> needs { Plot } {
+    let out: Vec<std.sys.EnvEntryBytes> = []
+    for e in entries {
+        let hit = Plot.settled(env_label(e.key.clone().into_str_lossy()))
+        match hit {
+            .Some(p) => if p.fault == "empty" {
+                out.push(std.sys.EnvEntryBytes { key: e.key.clone(), value: std.bytes.Bytes.new() })
+            },
+            .None => out.push(e.clone()),
+        }
+    }
+    out
+}
+
+// --- Process
+
+/// A program can fail to start for these reasons, and is never reported so once it has run.
+priv const RUN_REFUSE: str = "NotFound,Denied,EMFILE"
+/// A program can be running when these are reported: reading its output failed.
+priv const RUN_LIE: str = "EIO"
+
+/// Only a command with a time limit can run out of time.
+priv fn run_lies(cmd: std.sys.Command) -> str { if cmd.timeout_ns > 0 { "${RUN_LIE},TimedOut" } else { RUN_LIE.clone() } }
+
+pub fn crip.internal.run_order(cmd: std.sys.Command) -> Order needs { Plot } {
+    Plot.order("Process.run_status(${cmd.program})", Moves {
+        refuse: names(RUN_REFUSE),
+        lie: names(run_lies(cmd)),
+        twist: ["exit_1", "killed"],
+    })
+}
+pub fn crip.internal.run_refused(cmd: std.sys.Command, fault: u64) -> std.sys.IoError {
+    crip.internal.io_fault(RUN_REFUSE, fault, cmd.program)
+}
+pub fn crip.internal.run_lied(cmd: std.sys.Command, fault: u64) -> std.sys.IoError {
+    crip.internal.io_fault(run_lies(cmd), fault, cmd.program)
+}
+/// A program that gave up at once: it did nothing, said nothing and exited 1.
+pub fn crip.internal.run_gave_up() -> std.sys.Output {
+    std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+}
+/// A program that did its work, then was killed before it could exit, as when memory runs out.
+pub fn crip.internal.run_killed(move out: std.sys.Output) -> std.sys.Output {
+    out.status = .Signal { number: 9 }
+    out
+}

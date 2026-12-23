@@ -1,0 +1,144 @@
+/// Ready-made rivals for the services in Blood's standard library. A derive writes them into your
+/// own package, so crip itself never touches the machine and needs no permission to:
+///
+/// ```text
+/// @derive(crip.EnvRival, crip.ProcessRival) struct Foe {}
+///
+/// provide { std.sys.Env.Test, Foe.Env } { ... }
+/// ```
+///
+/// A derive can't read the operations of a service it only uses, so each is written out here. An
+/// operation passed straight through has no attack that would be fair.
+namespace crip
+
+/// Writes `layer {T}.Env`, a rival for `std.sys.Env`: a variable turns out unset or empty, and
+/// stays so for the run.
+@deriver(derive_env, outputs: ["layer {T}.Env"], uses: [
+    Plot, Order, std.sys.Env,
+    crip.internal.env_order, crip.internal.env_text, crip.internal.env_raw, crip.internal.env_entries,
+])
+pub trait EnvRival {}
+
+@budget(max_steps: 12000000)
+priv fn derive_env(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { env_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn env_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Env")?
+    let name = std.meta.local(mut b, "name")
+    let var = call(mut b, svc, "var", ["name"])
+    let var_bytes = call(mut b, svc, "var_bytes", ["name"])
+    let entries = call(mut b, svc, "vars_bytes", [])
+    let ops: Vec<std.meta.ImplFn> = [
+        body("var", quote {
+            match crip.internal.env_order($name) {
+                crip.Order.Twist { twist } => crip.internal.env_text(twist),
+                _ => $var,
+            }
+        }),
+        body("var_bytes", quote {
+            match crip.internal.env_order($name) {
+                crip.Order.Twist { twist } => crip.internal.env_raw(twist),
+                _ => $var_bytes,
+            }
+        }),
+        body("vars_bytes", quote { crip.internal.env_entries($entries) }),
+        pass(mut b, svc, "arg", ["i"]),
+        pass(mut b, svc, "arg0_bytes", []),
+        pass(mut b, svc, "arg_bytes", ["i"]),
+        pass_fallible(mut b, svc, "hostname", []),
+    ]
+    layer(b, s, svc, "Env", move ops)?
+}
+
+/// Writes `layer {T}.Process`, a rival for `std.sys.Process`: a program can't be started, exits 1,
+/// is killed, or finishes but its result is lost; a signalled process is already gone.
+///
+/// `std.sys.run_bytes`, `spawn_io` and the others that start programs without `run_status` ask for
+/// a private permit no rival can pass on, so under this layer they fail `Denied`.
+@deriver(derive_process, outputs: ["layer {T}.Process"], uses: [
+    Plot, Order, std.sys.Process,
+    crip.internal.run_order, crip.internal.run_refused, crip.internal.run_lied,
+    crip.internal.run_gave_up, crip.internal.run_killed,
+    crip.internal.io_order, crip.internal.io_fault, crip.internal.errno_fault,
+])
+pub trait ProcessRival {}
+
+@budget(max_steps: 12000000)
+priv fn derive_process(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { process_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Process")?
+    let cmd = std.meta.local(mut b, "cmd")
+    let run = call(mut b, svc, "run_status", ["cmd"])
+    let self_path = call(mut b, svc, "self_path", [])
+    let kill = call(mut b, svc, "kill", ["pid", "sig"])
+    let ops: Vec<std.meta.ImplFn> = [
+        body("run_status", quote {
+            match crip.internal.run_order($cmd) {
+                crip.Order.Refuse { fault } => fail crip.internal.run_refused($cmd, fault),
+                crip.Order.Lie { fault } => match $run? { _ => fail crip.internal.run_lied($cmd, fault) },
+                crip.Order.Twist { twist } => if twist == 0 { crip.internal.run_gave_up() } else { crip.internal.run_killed($run?) },
+                _ => $run?,
+            }
+        }),
+        body("self_path", quote {
+            match crip.internal.io_order("Process.self_path", "NotFound", "") {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("NotFound", fault, ""),
+                _ => $self_path?,
+            }
+        }),
+        pass(mut b, svc, "pid", []),
+        body("kill", quote {
+            match crip.internal.io_order("Process.kill", "ESRCH,EPERM", "") {
+                crip.Order.Refuse { fault } => fail crip.internal.errno_fault("ESRCH,EPERM", fault),
+                _ => $kill?,
+            }
+        }),
+        pass(mut b, svc, "ignore_sigpipe", []),
+        pass(mut b, svc, "exit", ["code"]),
+    ]
+    layer(b, s, svc, "Process", move ops)?
+}
+
+// --- Shared by every derive above
+
+priv fn body(name: str, value: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: .Default, body: value }
+}
+
+/// `Service.op(params)`, reading each parameter.
+priv fn call(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: Vec<str>) -> std.meta.Expr {
+    let args: Vec<std.meta.CallArg> = []
+    for p in params { args.push(std.meta.read_arg(std.meta.local(mut b, p))) }
+    std.meta.trait_call(mut b, svc, op, args)
+}
+
+/// An operation passed straight through.
+priv fn pass(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: Vec<str>) -> std.meta.ImplFn {
+    body(op, call(mut b, svc, op, params))
+}
+
+priv fn pass_fallible(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: Vec<str>) -> std.meta.ImplFn {
+    let value = call(mut b, svc, op, params)
+    body(op, std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value }))
+}
+
+/// `layer {T}.{name}: Service needs { Service, crip.Plot }`
+priv fn layer(move b: std.meta.Builder, s: std.meta.Schema, svc: std.meta.Def, name: str, move ops: Vec<std.meta.ImplFn>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let plot = std.meta.declared_use(s, "crip.Plot")?
+    let svc_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: svc, args: [] })
+    let plot_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: plot, args: [] })
+    std.meta.items(b, [std.meta.Item.Layer {
+        name: "${std.meta.def_info(s, s.target).name}.$name",
+        params: [],
+        needs: [svc_ty, plot_ty],
+        ops,
+        target: .Some(svc),
+    }])
+}

@@ -1,7 +1,8 @@
 # crip
 
 Turns the services your Blood code depends on against it, one call at a time, and tells you which
-attack broke it.
+attack broke it. It works on services you write, and comes with rivals for Blood's own, such as the
+environment and the programs you run.
 
 ```text
 crip: naive checkout: 1 call, 4 attacks, 2 broke it
@@ -101,16 +102,46 @@ printed is the attack that did it:
 dbg(crip.Plot.plan())
 ```
 
-## Services you don't own
+## Blood's own services
 
-You can't derive on `std.sys.Env` or another package's service, but you can write its rival by hand:
+Derive the rivals you need on an empty struct of yours, and provide them over a fake:
 
 ```blood
-priv layer Env.Rival: std.sys.Env needs { std.sys.Env, crip.Plot } {
-    fn var(name: str) -> Option<str> {
-        match crip.Plot.order("Env.var", .{ twist: ["unset"] }) {
+@derive(crip.EnvRival, crip.ProcessRival) struct Foe {}
+
+test "settings never land in /" {
+    provide { crip.Plot.Live } {
+        crip.assault("settings", .{}) {
+            provide { std.sys.Env.Test, Foe.Env } {
+                std.sys.Env.Test.set("HOME", "/me")
+                if settings_dir() == "/.app" { .Some("settings went to /") } else { .None }
+            }
+        }.assert_survived()
+    }
+}
+```
+
+| Derive | Writes | What it does |
+|---|---|---|
+| `EnvRival` | `Foe.Env` | A variable is `unset` or `empty`, and stays so for the run. |
+| `ProcessRival` | `Foe.Process` | A program can't start, does nothing and exits 1 (`exit_1`), does everything and is `killed`, or runs but its result is lost. A process you signal is gone, or isn't yours. |
+
+- **Use fakes only.** A lie about a real program really runs it.
+- Errors are named by cause: `NotFound`, `Denied`, `EMFILE`.
+- Each call is attacked only in ways the real service allows. A program that ran is never `NotFound`.
+- `std.sys.run_bytes`, `spawn_io` and the others that start programs without `run_status` fail
+  `Denied` under `Foe.Process`. They need a private permit that no rival can pass on.
+
+## Services you don't own
+
+You can't put `@derive(crip.Rival)` on another package's service, but you can write its rival by hand:
+
+```blood
+priv layer Mail.Rival: post.Mail needs { post.Mail, crip.Plot } {
+    fn unread(user: str) -> Option<u64> {
+        match crip.Plot.order("Mail.unread", .{ twist: ["unknown"] }) {
             .Twist { .. } => .None,
-            _ => std.sys.Env.var(name),
+            _ => post.Mail.unread(user),
         }
     }
     ..
@@ -120,6 +151,7 @@ priv layer Env.Rival: std.sys.Env needs { std.sys.Env, crip.Plot } {
 `Moves` lists what the real service could do, as `refuse`, `lie`, `twist` and `repeat`. The number in
 `.Refuse { fault }`, `.Lie { fault }` or `.Twist { twist }` is a position in the matching list. List an
 error under `lie` only if the call can have happened anyway: a program that ran can't then be `NotFound`.
+When an answer can't change during a run, ask with `crip.Plot.order_once`.
 
 For disks and networks, start with Blood's own `SimFs` and `SimNet`. They model crashes, torn writes
 and dropped packets, which crip doesn't.
