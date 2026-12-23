@@ -7,10 +7,32 @@ namespace crip
 /// `"NotFound,Denied"` as a list.
 priv fn names(list: str) -> Vec<str> { if list.is_empty() { [] } else { list.split(",") } }
 
-/// Asks about a call whose errors are the comma-separated names in `refuse` and `lie`.
-pub fn crip.internal.io_order(op: str, refuse: str, lie: str) -> Order needs { Plot } {
-    Plot.order(op, Moves { refuse: names(refuse), lie: names(lie) })
+/// Asks about a call on `what`, whose errors are the comma-separated names in `refuse` and `lie`.
+pub fn crip.internal.io_order(op: str, what: str, refuse: str, lie: str) -> Order needs { Plot } {
+    Plot.order(label(op, what), Moves { refuse: names(refuse), lie: names(lie) })
 }
+
+priv fn label(op: str, what: str) -> str { if what.is_empty() { op.clone() } else { "$op($what)" } }
+
+/// The last attack to hit `op` since `until` was last called, or `""`. Some answers bind later
+/// ones: a closed pipe doesn't reopen.
+priv fn standing(op: str, until: str) -> str needs { Plot } {
+    if Plot.truced() { return "" }
+    let calls = Plot.calls()
+    let i = calls.len()
+    while i > 0 {
+        i = i - 1
+        if calls[i].op == until { return "" }
+        if calls[i].op == op && calls[i].hit is .Some(p) { return p.fault.clone() }
+    }
+    ""
+}
+
+pub fn crip.internal.len(bytes: [u8]) -> u64 { bytes.len() }
+/// How much of a write lands before it fails partway.
+pub fn crip.internal.half(bytes: [u8]) -> u64 { bytes.len() / 2 }
+/// The cap that makes a read of up to `max` bytes come up short.
+pub fn crip.internal.short(max: u64) -> u64 { if max == 0 { 0 } else { 1 } }
 
 /// The `IoError` at position `fault` of `list`, blaming `path`.
 pub fn crip.internal.io_fault(list: str, fault: u64, path: str) -> std.sys.IoError {
@@ -44,6 +66,17 @@ priv fn errno(name: str) -> i32 {
         "ENOSPC" => std.os.ENOSPC,
         "EPERM" => std.os.EPERM,
         "ESRCH" => std.os.ESRCH,
+        "EXDEV" => std.os.EXDEV,
+        "ENOMEM" => std.os.ENOMEM,
+        "EADDRINUSE" => std.os.EADDRINUSE,
+        "EADDRNOTAVAIL" => std.os.EADDRNOTAVAIL,
+        "ECONNABORTED" => std.os.ECONNABORTED,
+        "ECONNREFUSED" => std.os.ECONNREFUSED,
+        "ECONNRESET" => std.os.ECONNRESET,
+        "EHOSTUNREACH" => std.os.EHOSTUNREACH,
+        "ENETUNREACH" => std.os.ENETUNREACH,
+        "ENOTCONN" => std.os.ENOTCONN,
+        "ENOTTY" => std.os.ENOTTY,
         // A name missing from this list is a mistake in crip, and every one is tried by its tests.
         _ => { assert false; 0 },
     }
@@ -67,12 +100,10 @@ pub fn crip.internal.env_raw(twist: u64) -> Option<std.bytes.Bytes> {
 pub fn crip.internal.env_entries(entries: Vec<std.sys.EnvEntryBytes>) -> Vec<std.sys.EnvEntryBytes> needs { Plot } {
     let out: Vec<std.sys.EnvEntryBytes> = []
     for e in entries {
-        let hit = Plot.settled(env_label(e.key.clone().into_str_lossy()))
-        match hit {
-            .Some(p) => if p.fault == "empty" {
-                out.push(std.sys.EnvEntryBytes { key: e.key.clone(), value: std.bytes.Bytes.new() })
-            },
-            .None => out.push(e.clone()),
+        match standing(env_label(e.key.clone().into_str_lossy()), "") {
+            "unset" => {},
+            "empty" => out.push(std.sys.EnvEntryBytes { key: e.key.clone(), value: std.bytes.Bytes.new() }),
+            _ => out.push(e.clone()),
         }
     }
     out
@@ -110,3 +141,215 @@ pub fn crip.internal.run_killed(move out: std.sys.Output) -> std.sys.Output {
     out.status = .Signal { number: 9 }
     out
 }
+
+// --- Fs
+
+pub fn crip.internal.os_name(path: std.path.OsPath) -> str { path.to_str_lossy() }
+
+/// Renaming can cross from one disk to another only when the folder changes.
+pub fn crip.internal.rename_refusals(from: str, to: str) -> str {
+    if folder(from) == folder(to) { "NotFound,Denied" } else { "NotFound,Denied,EXDEV" }
+}
+priv fn folder(path: str) -> str {
+    let parts = path.split("/")
+    let _: Option<str> = try parts.pop()
+    std.text.join(parts, "/")
+}
+
+/// Only creating a new file can find that one is already there.
+pub fn crip.internal.open_refusals(how: std.sys.OpenHow) -> str {
+    if how is .CreateNew { "NotFound,Denied,EMFILE,Exists" } else { "NotFound,Denied,EMFILE" }
+}
+
+/// Only a lock that was asked not to wait can answer that someone else holds it.
+pub fn crip.internal.lock_refusals(how: std.os.FlockMode) -> str {
+    match how {
+        .SharedNonBlocking | .ExclusiveNonBlocking => "WouldBlock",
+        _ => "",
+    }
+}
+
+/// A read of an open file, which may answer with less than there is.
+pub fn crip.internal.read_order(op: str) -> Order needs { Plot } {
+    Plot.order(op, Moves { refuse: ["EIO"], twist: ["short"] })
+}
+
+pub fn crip.internal.text_order(path: str) -> Order needs { Plot } {
+    Plot.order("Fs.read_text($path)", Moves { refuse: ["NotFound", "Denied", "EIO", "Malformed"] })
+}
+/// Whether the refusal is `Malformed`, which isn't an `IoError`.
+pub fn crip.internal.text_garbled(fault: u64) -> bool { fault == 3 }
+pub fn crip.internal.malformed() -> std.Malformed { std.Malformed { at: 0 } }
+
+// --- Net
+//
+// Labels carry the descriptor, as in `Net.send(3)`, and end what they say about it at `Net.close(3)`.
+
+priv fn socket_no(fd: std.os.Fd) -> str { "${fd.borrow().raw_fd()}" }
+
+/// Whether the peer is gone for good: a reset or closed connection never comes back.
+priv fn hung_up(fd: std.os.Fd) -> bool needs { Plot } {
+    if Plot.truced() { return false }
+    let n = socket_no(fd)
+    let calls = Plot.calls()
+    let i = calls.len()
+    while i > 0 {
+        i = i - 1
+        if !(calls[i].op.starts_with("Net.") && calls[i].op.ends_with("($n)")) { continue }
+        if calls[i].op == "Net.close($n)" { return false }
+        if calls[i].hit is .Some(p) && (p.fault == "ECONNRESET" || p.fault == "closed") { return true }
+    }
+    false
+}
+
+pub fn crip.internal.net_order(op: str, fd: std.os.Fd, refuse: str, lie: str) -> Order needs { Plot } {
+    crip.internal.io_order(op, socket_no(fd), refuse, lie)
+}
+
+/// `"BrokenPipe,ECONNRESET"`, and always `BrokenPipe` once the connection is gone.
+pub fn crip.internal.send_order(op: str, fd: std.os.Fd, len: u64, whole: bool) -> Order needs { Plot } {
+    let name = label(op, socket_no(fd))
+    if len == 0 { return Plot.order(name, Moves {}) }
+    if hung_up(fd) { let _ = Plot.order(name, Moves {}); return .Refuse { fault: 0 } }
+    Plot.order(name, Moves {
+        refuse: ["BrokenPipe", "ECONNRESET"],
+        lie: if whole { ["ECONNRESET"] } else { [] },
+        twist: if whole || len < 2 { [] } else { ["short"] },
+    })
+}
+
+/// `short`, then `closed`, and always `closed` once the connection is gone.
+pub fn crip.internal.recv_order(fd: std.os.Fd, max: u64) -> Order needs { Plot } {
+    let op = label("Net.recv_upto", socket_no(fd))
+    if max == 0 { return Plot.order(op, Moves {}) }
+    if hung_up(fd) { let _ = Plot.order(op, Moves {}); return .Twist { twist: 1 } }
+    Plot.order(op, Moves { refuse: ["ECONNRESET"], twist: ["short", "closed"] })
+}
+
+pub fn crip.internal.net_readable(fd: std.os.Fd, waiting: u64) -> u64 needs { Plot } { if hung_up(fd) { 0 } else { waiting } }
+
+/// How much is left to send from `from`.
+pub fn crip.internal.rest(tx: std.bytes.Bytes, from: u64) -> u64 { if from >= tx.len() { 0 } else { tx.len() - from } }
+/// The one byte a short send takes.
+pub fn crip.internal.one_byte(tx: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec([tx.view_of()[from]])
+}
+/// A short send of `a` then `b` takes one byte from whichever comes first.
+pub fn crip.internal.take_a(a: [u8]) -> u64 { if a.len() == 0 { 0 } else { 1 } }
+pub fn crip.internal.take_b(a: [u8], b: [u8]) -> u64 { if a.len() > 0 || b.len() == 0 { 0 } else { 1 } }
+
+/// A datagram can't be half sent, but the network can lose it or deliver it twice.
+pub fn crip.internal.datagram_order(fd: std.os.Fd) -> Order needs { Plot } {
+    Plot.order(label("Net.send_to", socket_no(fd)), Moves { refuse: ["ENETUNREACH"], twist: ["lost"], repeat: true })
+}
+
+pub fn crip.internal.addrs_order() -> Order needs { Plot } { Plot.order_once("Net.local_addrs", Moves { twist: ["offline"] }) }
+pub fn crip.internal.no_addrs() -> Vec<std.sys.Ipv4Addr> { [] }
+
+// --- Stdio
+
+/// Input that ended stays ended.
+pub fn crip.internal.stdin_order(op: str) -> Order needs { Plot } {
+    let ended = standing("Stdio.read_in", "") == "closed" || standing("Stdio.read_in_max", "") == "closed"
+    if ended { let _ = Plot.order(op, Moves {}); return .Twist { twist: 1 } }
+    Plot.order(op, Moves { refuse: ["EIO"], twist: ["short", "closed"] })
+}
+/// `"BrokenPipe,ENOSPC"`, and always `BrokenPipe` once whatever was reading is gone.
+pub fn crip.internal.stdout_order(op: str) -> Order needs { Plot } {
+    if standing(op, "") == "BrokenPipe" { let _ = Plot.order(op, Moves {}); return .Refuse { fault: 0 } }
+    Plot.order(op, Moves { refuse: ["BrokenPipe", "ENOSPC"], lie: ["ENOSPC"] })
+}
+pub fn crip.internal.is_tty(fd: i32, really: bool) -> bool needs { Plot } {
+    if Plot.order_once("Stdio.is_tty($fd)", Moves { twist: ["flipped"] }) is .Twist { .. } { !really } else { really }
+}
+
+// --- Clock
+//
+// Time that was lost stays lost, even after a truce: a clock that ran backwards then would be a bug
+// in crip, not in the code under test.
+
+priv const HOUR_NS: u64 = 3_600_000_000_000
+
+priv fn lost_ns() -> u64 needs { Plot } {
+    let sum = 0
+    for c in Plot.calls() {
+        if c.hit is .Some(p) && (p.fault == "pause" || p.fault == "oversleep") { sum = sum + HOUR_NS }
+    }
+    sum
+}
+pub fn crip.internal.clock_now(really: u64) -> u64 needs { Plot } {
+    let _ = Plot.order("Clock.now", Moves { twist: ["pause"] })
+    really + lost_ns()
+}
+pub fn crip.internal.clock_wall(really: std.time.Timestamp) -> std.time.Timestamp needs { Plot } {
+    let _ = Plot.order("Clock.wall", Moves { twist: ["set_back", "set_ahead"] })
+    let ns = really.ns + lost_ns().to_i64()
+    for c in Plot.calls() {
+        if c.hit is .Some(p) {
+            if p.fault == "set_back" { ns = ns - HOUR_NS.to_i64() }
+            if p.fault == "set_ahead" { ns = ns + HOUR_NS.to_i64() }
+        }
+    }
+    std.time.Timestamp { ns }
+}
+pub fn crip.internal.clock_slept() needs { Plot } { let _ = Plot.order("Clock.sleep", Moves { twist: ["oversleep"] }) }
+
+// --- Dns
+
+pub fn crip.internal.dns_order(host: str) -> Order needs { Plot } {
+    Plot.order("Dns.resolve($host)", Moves { refuse: ["NotFound", "TemporaryFailure", "ServerFailure"], twist: ["dead_first"] })
+}
+pub fn crip.internal.dns_fault(fault: u64, host: str) -> std.sys.DnsError {
+    if fault == 0 { .NotFound { host: host.clone() } } else if fault == 1 { .TemporaryFailure { host: host.clone() } } else { .ServerFailure { host: host.clone() } }
+}
+/// Puts an address nobody has (RFC 5737) ahead of the ones that work.
+pub fn crip.internal.dns_dead_first(found: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["192.0.2.1"]
+    for a in found { out.push(a.clone()) }
+    out
+}
+
+// --- Poll and Signals
+
+pub fn crip.internal.poll_order() -> Order needs { Plot } { Plot.order("Poll.wait", Moves { twist: ["early"] }) }
+/// A wait that a signal ended early: no events, and the buffer cleared as `Poll.wait` promises.
+pub fn crip.internal.woke_early(mut out: Vec<std.sys.PollEvent>) -> u64 { out.clear(); 0 }
+
+/// A signal that hasn't arrived yet. The real one stays queued for the next call.
+pub fn crip.internal.signal_order(op: str) -> Order needs { Plot } { Plot.order(op, Moves { twist: ["none"] }) }
+
+// --- Tty
+
+pub fn crip.internal.winsize_order() -> Order needs { Plot } { Plot.order("Tty.winsize", Moves { refuse: ["ENOTTY"], twist: ["zero"] }) }
+/// What a terminal that was never told its size answers, as under many CI runners.
+pub fn crip.internal.no_size() -> std.sys.Winsize { std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 } }
+
+// --- Caps, HostTelemetry and Log
+
+pub fn crip.internal.cap_state(cap: std.sys.Cap, really: std.sys.CapState) -> std.sys.CapState needs { Plot } {
+    match Plot.order_once("Caps.query(${cap.name()})", Moves { twist: ["no", "denied"] }) {
+        .Twist { twist } => if twist == 0 { .No } else { .Denied },
+        _ => really,
+    }
+}
+
+/// `no_signal` is a host that reveals nothing; `throttled` is one CPU's worth of quota, all spent.
+pub fn crip.internal.telemetry(move really: std.sys.TelemetrySnapshot) -> std.sys.TelemetrySnapshot needs { Plot } {
+    match Plot.order("HostTelemetry.sample", Moves { twist: ["no_signal", "throttled"] }) {
+        .Twist { twist } => if twist == 0 {
+            std.sys.TelemetrySnapshot { now_ns: really.now_ns }
+        } else {
+            really.quota_us = really.period_us
+            really.nr_periods = really.nr_periods + 1
+            really.nr_throttled = really.nr_throttled + 1
+            really.throttled_us = really.throttled_us + really.period_us
+            really
+        },
+        _ => really,
+    }
+}
+
+pub fn crip.internal.log_enabled(target: str, really: bool) -> bool needs { Plot } {
+    if Plot.order_once(label("Log.enabled", target), Moves { twist: ["flipped"] }) is .Twist { .. } { !really } else { really }
+}
+pub fn crip.internal.span_order(name: str) -> Order needs { Plot } { Plot.order(label("Log.begin_span", name), Moves { twist: ["none"] }) }

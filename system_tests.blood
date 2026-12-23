@@ -1,7 +1,7 @@
 /// The ready-made rivals, over fakes only: a lie about a real program would really have run it.
 namespace crip
 
-@derive(Copy, EnvRival, ProcessRival)
+@derive(Copy, EnvRival, ProcessRival, FsRival, NetRival, UnixRival, StdioRival, ClockRival, RandomRival, DnsRival, PollRival, SignalsRival, TtyRival, TlsRootsRival, LogRival)
 priv struct Foe {}
 
 priv fn one(at: u64, attack: Attack, fault: str) -> Vec<Strike> { [Strike { at, attack, fault: fault.clone() }] }
@@ -145,5 +145,475 @@ test "a signalled process can be gone or someone else's" {
         std.sys.Process.kill(9, 15)?
         assert std.sys.Process.self_path()? == "/bin/me"
         assert std.sys.Process.pid() == 7
+    }
+}
+
+/// Attacks the untouched run offered, one list per call, as `op: refuse / lie / twist / repeat`.
+priv fn offers() -> Vec<str> needs { Plot } {
+    [ "${c.op}: ${std.text.join(c.moves.refuse, ",")} / ${std.text.join(c.moves.lie, ",")} / ${std.text.join(c.moves.twist, ",")} / ${c.moves.repeat}" for c in Plot.calls() ]
+}
+
+/// What an operation answered: `ok`, or the reason it failed.
+priv fn why(r: Result<(), std.sys.IoError>) -> str { match r { .Ok(_) => "ok", .Err(e) => "${e.kind}" } }
+
+priv fn raw(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+// --- Fs
+
+priv fn fs_close(move fd: std.os.Fd) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.close(move fd) }
+
+/// Makes every call `std.sys.Fs` has, whatever the ones before it answered.
+priv fn every_fs_call() needs { std.sys.Fs } {
+    let o = std.path.OsPath.from_str("/d/o")
+    let o2 = std.path.OsPath.from_str("/d/o2")
+    let into = std.bytes.Bytes.new()
+    let t = std.sys.FileTime.Now
+    let _: Option<()> = try std.sys.Fs.make_dir_all("/d")
+    let _: Option<()> = try std.sys.Fs.create_dir_mode("/d/m", 448)
+    let _: Option<()> = try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str("/d/n"), 448)
+    let _: Option<()> = try std.sys.Fs.write("/d/a", [1, 2, 3, 4])
+    let _: Option<()> = try std.sys.Fs.write_os(o, [1, 2])
+    let _: Option<Vec<u8>> = try std.sys.Fs.read("/d/a")
+    let _: Option<()> = try std.sys.Fs.read_into("/d/a", mut into)
+    let _: Option<()> = try std.sys.Fs.read_into_os(o, mut into)
+    let _: Option<str> = try std.sys.Fs.read_text("/d/a")
+    let _: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/d")
+    let _: Option<std.os.DirListing> = try std.sys.Fs.list_lossless("/d")
+    let _: Option<std.sys.Stat> = try std.sys.Fs.stat("/d/a")
+    let _: Option<std.sys.Stat> = try std.sys.Fs.stat_os(o)
+    let _: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(o)
+    let _: Option<bool> = try std.sys.Fs.exists("/d/a")
+    let _: Option<bool> = try std.sys.Fs.exists_os(o)
+    let _: Option<str> = try std.sys.Fs.resolve("/d/a")
+    let _: Option<()> = try std.sys.Fs.symlink("/d/a", "/d/s")
+    let _: Option<str> = try std.sys.Fs.read_link("/d/s")
+    let _: Option<()> = try std.sys.Fs.link_os(o, o2)
+    let _: Option<u64> = try std.sys.Fs.copy_file_with("/d/a", "/d/c", .{})
+    let _: Option<()> = try std.sys.Fs.rename("/d/c", "/d/e")
+    let _: Option<()> = try std.sys.Fs.rename_os(o2, std.path.OsPath.from_str("/d/m/o2"))
+    let _: Option<()> = try std.sys.Fs.exchange("/d/a", "/d/e")
+    let _: Option<()> = try std.sys.Fs.set_times("/d/a", t, t)
+    let _: Option<()> = try std.sys.Fs.set_times_nofollow("/d/a", t, t)
+    let _: Option<()> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/d"))
+    match try std.sys.Fs.open("/d/a", .ReadWrite) { .Err(_) => {}, .Ok(fd) => {
+        let _: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        let _: Option<()> = try std.sys.Fs.lock(fd, .Unlock)
+        let _: Option<u64> = try std.sys.Fs.read_some(fd, mut into)
+        let _: Option<u64> = try std.sys.Fs.read_some_max(fd, mut into, 2)
+        let _: Option<u64> = try std.sys.Fs.read_at(fd, 0, 2, mut into)
+        let _: Option<()> = try std.sys.Fs.write_all(fd, raw("hello"))
+        let _: Option<u64> = try std.sys.Fs.write_at(fd, 0, raw("hello"))
+        let _: Option<u64> = try std.sys.Fs.size(fd)
+        let _: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+        let _: Option<()> = try std.sys.Fs.truncate(fd, 2)
+        let _: Option<()> = try std.sys.Fs.set_times_fd(fd, t, t)
+        let _: Option<()> = try std.sys.Fs.sync(fd, .Stable)
+        match try std.sys.Fs.mmap_ro_fd(fd) { .Ok(m) => { let _: Option<()> = try std.ReadMap.close(move m) }, .Err(_) => {} }
+        match try std.sys.Fs.mmap_shm_ro_fd(fd) { .Ok(m) => { let _: Option<()> = try std.SharedReadMap.close(move m) }, .Err(_) => {} }
+        fs_close(move fd)
+    } }
+    match try std.sys.Fs.mmap_ro_os(o) { .Ok(m) => { let _: Option<()> = try std.ReadMap.close(move m) }, .Err(_) => {} }
+    match try std.sys.Fs.open_mode_os(o, .Read, 384) { .Ok(fd) => { let _ = std.os.into_raw(move fd) }, .Err(_) => {} }
+    let _: Option<()> = try std.sys.Fs.remove("/d/a")
+    let _: Option<()> = try std.sys.Fs.remove_os(o)
+    let _: Option<()> = try std.sys.Fs.remove_tree("/d")
+}
+
+test "every attack on every file call can be carried out" {
+    provide { Plot.Live } {
+        let r = crip.assault("files", .{}) {
+            provide { std.sys.MemFs, Foe.Fs } { every_fs_call(); .None }
+        }
+        r.assert_survived()
+        assert (r.calls, r.attacks) == (48, 107)
+    }
+}
+
+test "a file read comes up short only where the contract allows it" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.write("/f", raw("hello"))?
+        let fd = std.sys.Fs.open("/f", .ReadWrite)?
+        defer fs_close(move fd)
+        let got = std.bytes.Bytes.new()
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Fs.read_some(fd, mut got)? == 1
+        assert std.sys.Fs.read_some(fd, mut got)? == 4
+        assert got.to_str()? == "hello"
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Fs.read_at(fd, 0, 5, mut got)? == 5
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Fs.write_at(fd, 0, raw("HELLO"))? == 5
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Fs.read_some_max(fd, mut got, 0)? == 0
+    }
+}
+
+test "a disk that fills up keeps the first half of the write" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.write("/f", [])?
+        let fd = std.sys.Fs.open("/f", .ReadWrite)?
+        defer fs_close(move fd)
+        Plot.begin(one(1, .Lie, "ENOSPC"), 100)
+        assert why(try std.sys.Fs.write_all(fd, raw("abcdef"))) == "No space left on device"
+        assert std.sys.Fs.read("/f")? == raw("abc")
+        Plot.begin(one(1, .Refuse, "ENOSPC"), 100)
+        assert why(try std.sys.Fs.write_all(fd, raw("xyz"))) == "No space left on device"
+        assert std.sys.Fs.read("/f")? == raw("abc")
+        Plot.begin(one(1, .Lie, "ENOSPC"), 100)
+        assert (try std.sys.Fs.write_at(fd, 0, raw("ZZZZ"))) is .Err(_)
+        assert std.sys.Fs.read("/f")? == raw("ZZc")
+    }
+}
+
+test "a lost reply leaves the change made, and a refusal doesn't" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.write("/f", [1])?
+        Plot.begin(one(1, .Refuse, "NotFound"), 100)
+        assert why(try std.sys.Fs.remove("/f")) == "No such file or directory"
+        Plot.truce()
+        assert std.sys.Fs.exists("/f")?
+        Plot.begin(one(1, .Lie, "EIO"), 100)
+        assert why(try std.sys.Fs.remove("/f")) == "Input/output error"
+        Plot.truce()
+        assert !std.sys.Fs.exists("/f")?
+    }
+}
+
+test "a rename crosses disks only when the folder changes" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/f", [1])?
+        Plot.begin([], 100)
+        std.sys.Fs.rename("/f", "/g")?
+        std.sys.Fs.rename("/g", "/d/g")?
+        assert offers() == [
+            "Fs.rename(/f): NotFound,Denied / EIO /  / false",
+            "Fs.rename(/g): NotFound,Denied,EXDEV / EIO /  / false",
+        ]
+    }
+}
+
+test "text can be garbled, an opened file is never lied about, and a close is never refused" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.write("/f", [104, 105])?
+        Plot.begin(one(1, .Refuse, "Malformed"), 100)
+        let said = try { std.sys.Fs.read_text("/f")? } catch { std.sys.IoError { .. } => "io", std.Malformed { .. } => "garbled" }
+        assert said == "garbled"
+        Plot.begin([], 100)
+        let fd = std.sys.Fs.open("/f", .Read)?
+        assert std.sys.Fs.native_fd(fd) is .None
+        assert !std.sys.Fs.allow_native_child_mutations(fd)
+        std.sys.Fs.close(move fd)?
+        fs_close(move std.sys.Fs.open("/new", .CreateNew)?)
+        assert offers() == [
+            "Fs.open(/f): NotFound,Denied,EMFILE /  /  / false",
+            "Fs.close:  / EIO /  / false",
+            "Fs.open(/new): NotFound,Denied,EMFILE,Exists /  /  / false",
+            "Fs.close:  / EIO /  / false",
+        ]
+    }
+}
+
+// --- Net
+
+priv fn net_close(move fd: std.os.Fd) needs { std.sys.Net } { let _: Option<()> = try std.sys.Net.close(move fd) }
+
+/// A connected pair on the simulated network, `(client, server)`.
+priv fn dial() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer net_close(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let server = try { std.sys.Net.accept(listener)? } catch { e => { net_close(move client); fail e } }
+    (client, server)
+}
+
+test "a stream reads and writes short, and a send can fail halfway" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let (client, server) = dial()?
+        defer net_close(move client)
+        defer net_close(move server)
+        let got = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.from_vec(raw("hello"))
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Net.send_from(client, tx, 1)? == 1
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 1
+        assert got.to_str()? == "e"
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Net.send_vectored2(client, raw(""), raw("xy"))? == 1
+        assert std.sys.Net.send_vectored2(client, raw("ab"), raw("cd"))? == 4
+        got.clear()
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 5
+        assert got.to_str()? == "xabcd"
+        Plot.begin(one(1, .Lie, "ECONNRESET"), 100)
+        assert why(try std.sys.Net.send(client, raw("123456"))) == "Connection reset by peer"
+        got.clear()
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 3
+        assert std.sys.Net.native_fd(client) is .None
+    }
+}
+
+test "a connection that is gone stays gone until its socket is closed" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let (client, server) = dial()?
+        defer net_close(move client)
+        defer net_close(move server)
+        let got = std.bytes.Bytes.new()
+        std.sys.Net.send(client, raw("hello"))?
+        Plot.begin(one(1, .Twist, "closed"), 100)
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 0
+        assert std.sys.Net.readable(server)? == 0
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 0
+        assert why(try std.sys.Net.send(server, raw("x"))) == "Broken pipe"
+        // The other end is another socket, and isn't affected.
+        std.sys.Net.send(client, raw("!"))?
+        Plot.truce()
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 6
+    }
+}
+
+priv shareable service Wire {
+    fn send()
+    fn sent() -> u64
+}
+priv layer Wire.Live: Wire {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    fn send() { n.with_mutex { x => x = x + 1 } }
+    fn sent() -> u64 { n.with_mutex { x => x } }
+}
+/// Counts datagrams instead of sending them.
+priv layer CountingNet: std.sys.Net needs { std.sys.Net, Wire } {
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        Wire.send()
+        bytes.len()
+    }
+    ..
+}
+
+test "a datagram can be lost or doubled but never shortened" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Wire.Live, CountingNet, Foe.Net } {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close(move fd)
+        let to = std.sys.SocketAddr.localhost(9)
+        Plot.begin(one(1, .Twist, "lost"), 100)
+        assert (std.sys.Net.send_to(fd, to, raw("abc"))?, Wire.sent()) == (3, 0)
+        Plot.begin(one(1, .Repeat, ""), 100)
+        assert (std.sys.Net.send_to(fd, to, raw("abc"))?, Wire.sent()) == (3, 2)
+    }
+}
+
+test "every attack on a dialled exchange can be carried out" {
+    provide { Plot.Live } {
+        let r = crip.assault("exchange", .{}) {
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+                let got = std.bytes.Bytes.new()
+                match try dial() { .Err(_) => {}, .Ok((client, server)) => {
+                    let _: Option<()> = try std.sys.Net.send(client, raw("hello"))
+                    let _: Option<u64> = try std.sys.Net.recv_upto(server, mut got, 9)
+                    let _: Option<()> = try std.sys.Net.shutdown_write(client)
+                    let _: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
+                    net_close(move client)
+                    net_close(move server)
+                } }
+                .None
+            }
+        }
+        r.assert_survived()
+        assert (r.calls, r.attacks) == (10, 18)
+    }
+}
+
+// --- Stdio
+
+test "standard input comes up short, and once ended stays ended" {
+    provide { Plot.Live, std.sys.Stdio.Capture, Foe.Stdio } {
+        std.sys.Stdio.Capture.feed_text("hello")
+        let got = std.bytes.Bytes.new()
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Stdio.read_in(mut got)? == 1
+        assert std.sys.Stdio.read_in(mut got)? == 4
+        std.sys.Stdio.Capture.feed_text("more")
+        Plot.begin(one(1, .Twist, "closed"), 100)
+        assert std.sys.Stdio.read_in(mut got)? == 0
+        assert std.sys.Stdio.read_in_max(mut got, 9)? == 0
+        assert got.to_str()? == "hello"
+    }
+}
+
+test "output breaks for good, or fills up halfway" {
+    provide { Plot.Live, std.sys.Stdio.Capture, Foe.Stdio } {
+        Plot.begin(one(1, .Refuse, "BrokenPipe"), 100)
+        assert why(try std.sys.Stdio.write_out(raw("one"))) == "Broken pipe"
+        assert why(try std.sys.Stdio.write_out(raw("two"))) == "Broken pipe"
+        assert why(try std.sys.Stdio.write_err_bytes(raw("err"))) == "ok"
+        Plot.begin(one(1, .Lie, "ENOSPC"), 100)
+        assert why(try std.sys.Stdio.write_out(raw("abcd"))) == "No space left on device"
+        assert std.sys.Stdio.Capture.stdout_text()? == "ab"
+        let was = std.sys.Stdio.is_tty(1)
+        Plot.begin(one(1, .Twist, "flipped"), 100)
+        assert (std.sys.Stdio.is_tty(1), std.sys.Stdio.is_tty(1), std.sys.Stdio.is_tty(2)) == (!was, !was, was)
+    }
+}
+
+// --- Clock
+
+test "lost time stays lost and the clock never runs backwards" {
+    provide { Plot.Live, std.sys.Clock.Test, Foe.Clock } {
+        let hour: u64 = 3_600_000_000_000
+        let start = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns
+        Plot.begin(one(2, .Twist, "pause"), 100)
+        assert std.sys.Clock.now() == start
+        assert std.sys.Clock.now() == start + hour
+        assert std.sys.Clock.now() == start + hour
+        assert std.sys.Clock.wall().ns == wall + hour.to_i64()
+        Plot.truce()
+        assert std.sys.Clock.now() == start + hour
+        Plot.begin(one(1, .Twist, "oversleep"), 100)
+        std.sys.Clock.sleep(std.time.Duration { ns: 5 })
+        assert std.sys.Clock.now() == start + hour + 5
+        Plot.begin(one(1, .Twist, "set_back"), 100)
+        assert std.sys.Clock.wall().ns == wall + 5 - hour.to_i64()
+        assert std.sys.Clock.now() == start + 5
+        Plot.begin(one(1, .Refuse, "NotFound"), 100)
+        assert (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: 0 })) is .Err(_)
+    }
+}
+
+// --- Random, Dns, TlsRoots
+
+test "a machine can have no randomness, names or root certificates" {
+    provide { Plot.Live, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Test, Foe.Random, Foe.Dns, Foe.TlsRoots } {
+        std.sys.DnsTable.set("a.test", ["10.0.0.1"])
+        Plot.begin(one(1, .Refuse, "EIO"), 100)
+        assert (try std.sys.Random.bytes(4)) is .Err(e) && e.code == std.os.EIO
+        assert std.sys.Random.bytes(4)?.len() == 4
+        for name in ["NotFound", "TemporaryFailure", "ServerFailure"] {
+            Plot.begin(one(1, .Refuse, name), 100)
+            let said = try { let _ = std.sys.Dns.resolve("a.test")?; "ok" } catch {
+                std.sys.DnsError.NotFound { host } => "NotFound $host",
+                std.sys.DnsError.TemporaryFailure { host } => "TemporaryFailure $host",
+                std.sys.DnsError.ServerFailure { host } => "ServerFailure $host",
+                std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => "another error",
+            }
+            assert said == "$name a.test"
+        }
+        Plot.begin(one(1, .Twist, "dead_first"), 100)
+        assert std.sys.Dns.resolve("a.test")? == ["192.0.2.1", "10.0.0.1"]
+        for name in ["NotFound", "Denied"] {
+            Plot.begin(one(1, .Refuse, name), 100)
+            assert (try std.sys.TlsRoots.system_roots()) is .Err(_)
+        }
+    }
+}
+
+// --- Poll and Signals
+
+test "a wait that ends early clears its buffer and reports nothing" {
+    provide { Plot.Live, std.sys.Poll.Test, Foe.Poll } {
+        let p = std.sys.Poll.open()?
+        let events: Vec<std.sys.PollEvent> = [std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: false, hangup: false, error: false }]
+        Plot.begin(one(1, .Twist, "early"), 100)
+        assert std.sys.Poll.wait(mut p, mut events, .None)? == 0
+        assert events.is_empty()
+        Plot.begin([], 100)
+        std.sys.Poll.register(mut p, 3, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.modify(mut p, 3, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.deregister(mut p, 3)?
+        std.sys.Poll.close(mut p)?
+        assert offers() == ["Poll.register: ENOMEM,ENOSPC /  /  / false", "Poll.close:  / EIO /  / false"]
+        assert std.sys.Poll.batch_capacity() == std.sys.POLL_BATCH
+    }
+}
+
+test "a signal noticed late is never lost" {
+    provide { Plot.Live, std.sys.Signals.Test, Foe.Signals } {
+        let w = std.sys.Signals.open([.Int])?
+        std.sys.Signals.Test.inject(.Int)
+        Plot.begin([Strike { at: 1, attack: .Twist, fault: "none" }, Strike { at: 2, attack: .Twist, fault: "none" }], 100)
+        assert (try std.sys.Signals.wait(w, .None)) is .Ok(.None)
+        assert (try std.sys.Signals.try_recv(w)) is .Ok(.None)
+        assert (try std.sys.Signals.try_recv(w)) is .Ok(.Some(.Int))
+        assert std.sys.Signals.poll_fd(w) is .None
+        Plot.begin(one(1, .Lie, "EIO"), 100)
+        assert why(try std.sys.Signals.close(move w)) == "Input/output error"
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+// --- Log
+
+test "logging can be switched and a span can go unrecorded" {
+    provide { Plot.Live, std.Log.Null, Foe.Log } {
+        Plot.begin(one(1, .Twist, "flipped"), 100)
+        assert std.Log.enabled(.Info, "db")
+        assert std.Log.enabled(.Warn, "db")
+        assert !std.Log.enabled(.Info, "web")
+        std.Log.emit(.Info, "db", .None, "hi", [])
+        Plot.begin(one(1, .Twist, "none"), 100)
+        match std.Log.begin_span(.Info, "db", .None, "query", []) {
+            .Some(o) => { std.Log.end_span(move o, .Ok, []); assert false },
+            .None => {},
+        }
+    }
+}
+
+// --- Unix and Tty
+
+/// Hands out descriptors that name nothing, which is all a rival needs.
+priv layer HollowUnix: std.sys.Unix {
+    fn listen(_path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(90) }
+    fn listen_with_mode(_path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(91) }
+    fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(92) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(93) }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { (std.os.from_raw(94), std.os.from_raw(95)) }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { (std.os.from_raw(96), std.os.from_raw(97)) }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+}
+
+/// What a call that opens something answered, forgetting the descriptor.
+priv fn opened(move r: Result<std.os.Fd, std.sys.IoError>) -> str {
+    match move r { .Ok(fd) => { let _ = std.os.into_raw(move fd); "ok" }, .Err(e) => "${e.path}: ${e.kind}" }
+}
+
+test "a local socket can be taken, missing, off limits or unattended" {
+    provide { Plot.Live, HollowUnix, Foe.Unix } {
+        Plot.begin([], 100)
+        assert opened(try std.sys.Unix.connect("/s")) == "ok"
+        assert offers() == ["Unix.connect(/s): NotFound,Denied,ECONNREFUSED /  /  / false"]
+        Plot.begin(one(1, .Refuse, "ECONNREFUSED"), 100)
+        assert opened(try std.sys.Unix.connect("/s")) == "/s: Connection refused"
+        Plot.begin(one(1, .Refuse, "EADDRINUSE"), 100)
+        assert opened(try std.sys.Unix.listen("/s", 1)) == "/s: Address already in use"
+        Plot.begin(one(1, .Refuse, "Denied"), 100)
+        assert opened(try std.sys.Unix.listen_with_mode("/s", 1, 384)) == "/s: Permission denied"
+        Plot.begin(one(1, .Refuse, "EMFILE"), 100)
+        let said = match try std.sys.Unix.pair() {
+            .Ok((a, b)) => { let _ = std.os.into_raw(move a); let _ = std.os.into_raw(move b); "ok" },
+            .Err(e) => "${e.kind}",
+        }
+        assert said == "Too many open files"
+    }
+}
+
+priv layer Wide: std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { std.sys.TtyMode { words: [0; 9] } }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}
+
+test "a terminal can have no width, or not be a terminal" {
+    provide { Plot.Live, Wide, Foe.Tty } {
+        let fd = std.os.from_raw(98)
+        Plot.begin(one(1, .Twist, "zero"), 100)
+        assert (try std.sys.Tty.winsize(fd)) is .Ok(size) && size.cols == 0
+        assert (try std.sys.Tty.winsize(fd)) is .Ok(size) && size.cols == 80
+        Plot.begin(one(1, .Refuse, "ENOTTY"), 100)
+        assert (try std.sys.Tty.winsize(fd)) is .Err(_)
+        Plot.begin(one(1, .Refuse, "ENOTTY"), 100)
+        assert (try std.sys.Tty.raw_mode(fd)) is .Err(_)
+        Plot.begin([], 100)
+        if (try std.sys.Tty.raw_mode(fd)) is .Ok(mode) { assert why(try std.sys.Tty.restore(fd, mode)) == "ok" } else { assert false }
+        let _ = std.os.into_raw(move fd)
     }
 }

@@ -1,8 +1,8 @@
 # crip
 
-Turns the services your Blood code depends on against it, one call at a time, and tells you which
-attack broke it. It works on services you write, and comes with rivals for Blood's own, such as the
-environment and the programs you run.
+Systematic fault injection for Blood. It turns the services your code depends on against it, one call
+at a time, and tells you which attack broke it. It works on services you write, and comes with rivals
+for Blood's own: files, network, clock, environment, processes and the rest.
 
 ```text
 crip: naive checkout: 1 call, 4 attacks, 2 broke it
@@ -22,7 +22,7 @@ crip: naive checkout: 1 call, 4 attacks, 2 broke it
 Push this folder to a Git repository, tag it, then in your project:
 
 ```sh
-blood pkg add github:YOU/crip@v0.1.0
+blood pkg add github:YOU/crip@v0.2.0
 ```
 
 It needs no capabilities. To try the example here, run `blood test`.
@@ -121,16 +121,48 @@ test "settings never land in /" {
 }
 ```
 
-| Derive | Writes | What it does |
-|---|---|---|
-| `EnvRival` | `Foe.Env` | A variable is `unset` or `empty`, and stays so for the run. |
-| `ProcessRival` | `Foe.Process` | A program can't start, does nothing and exits 1 (`exit_1`), does everything and is `killed`, or runs but its result is lost. A process you signal is gone, or isn't yours. |
+Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` writes `Foe.Fs`:
 
-- **Use fakes only.** A lie about a real program really runs it.
-- Errors are named by cause: `NotFound`, `Denied`, `EMFILE`.
-- Each call is attacked only in ways the real service allows. A program that ran is never `NotFound`.
-- `std.sys.run_bytes`, `spawn_io` and the others that start programs without `run_status` fail
-  `Denied` under `Foe.Process`. They need a private permit that no rival can pass on.
+| Derive | What goes wrong |
+|---|---|
+| `EnvRival` | A variable is `unset` or `empty`, and stays so for the run. |
+| `ProcessRival` | A program can't start, does nothing and exits 1 (`exit_1`), does everything and is `killed`, or runs but its result is lost. A process you signal is gone, or isn't yours. |
+| `FsRival` | Files are missing or off limits. The disk fills up halfway through a write. Reads come up `short`. A change is made but reported failed. |
+| `NetRival` | Connections are refused, reset halfway through a send, or `closed` early. Reads and writes come up `short`. Datagrams are `lost` or arrive twice. |
+| `UnixRival` | A socket's path is taken, missing, off limits or unattended. |
+| `StdioRival` | Output breaks or fills up. Input comes up `short` or is `closed` early. A terminal isn't one, or the reverse (`flipped`). |
+| `ClockRival` | An hour goes missing between two readings (`pause`) or in a sleep (`oversleep`). The wall clock is `set_back` or `set_ahead`. |
+| `RandomRival` | There is no randomness to give. |
+| `DnsRival` | A name isn't found, the lookup fails, or the first address is dead (`dead_first`). |
+| `PollRival` | A wait ends `early` with nothing ready. |
+| `SignalsRival` | A signal is noticed late (`none`), but never lost. |
+| `TtyRival` | The terminal isn't one, or has `zero` size. |
+| `TlsRootsRival` | There are no root certificates, or they can't be read. |
+| `CapsRival` | A system feature is missing (`no`) or switched off (`denied`). |
+| `HostTelemetryRival` | The host reveals nothing (`no_signal`) or is throttling you (`throttled`). |
+| `LogRival` | Logging is on when it was off, or the reverse (`flipped`). A span isn't recorded (`none`). |
+
+- **Use fakes only.** A lie about a real delete really deletes.
+- Errors are named by cause: `NotFound`, `ENOSPC`, `ECONNRESET`.
+- Each call is attacked only in ways the real service allows. A program that ran is never `NotFound`,
+  `Fs.read_at` is never short, and closing is never refused.
+- What can't be undone lasts: a reset connection stays dead until you close it, and lost time stays lost.
+- A failed write of a whole buffer (`Fs.write_all`, `Fs.write_at`, `Net.send`, `Stdio.write_out`) either
+  wrote nothing (`refuse`) or left its first half behind (`lie`).
+- `repeat` is only for `Net.send_to`. Nothing else here happens twice by itself.
+- Short reads need a fake with `read_some_max` or `read_in_max`. `MemFs`, `SimFs` and `Stdio.Capture`
+  have them.
+
+No permissions are needed, except that `CapsRival` and `HostTelemetryRival` need this in your
+`package.blood`, because Blood counts those two services as foreign code:
+
+```blood
+ffi: .Some { value: Ffi { symbols: [] } }
+```
+
+Some of Blood's helpers skip the service and ask for a private permit that no rival can pass on.
+`std.sys.run_bytes`, `spawn_io` and the others that start programs without `run_status` fail `Denied`
+under a `ProcessRival` layer, and file watchers are off under an `FsRival` one.
 
 ## Services you don't own
 
@@ -153,13 +185,14 @@ priv layer Mail.Rival: post.Mail needs { post.Mail, crip.Plot } {
 error under `lie` only if the call can have happened anyway: a program that ran can't then be `NotFound`.
 When an answer can't change during a run, ask with `crip.Plot.order_once`.
 
-For disks and networks, start with Blood's own `SimFs` and `SimNet`. They model crashes, torn writes
-and dropped packets, which crip doesn't.
+For power cuts, slow networks and partitions, use Blood's own `SimFs` and `SimNet`. They simulate the
+whole disk or network, where crip attacks one call at a time. You can put a rival over either.
 
 ## Limits
 
 - It finds broken rules, not all bugs. A rule you don't write can't break.
 - Scenes must make the same calls every run: no threads, real clock or outside state.
+- There are no rivals for `Tasks`, `Gen`, extern services or the test and simulation controls.
 - Tests run on the native engine (the default), not `--engine vm`, so `--fuzz` doesn't work with it.
 - `repeat` skips operations with a `mut` parameter. `lie` and `repeat` skip ones that return a linear
   value, and `repeat` skips ones that take one.

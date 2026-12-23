@@ -71,10 +71,10 @@ pub shareable service Plot {
     /// environment variable. Only the first call to `op` can be attacked, and later ones are given
     /// the same order.
     fn order_once(op: str, moves: Moves) -> Order
-    /// The attack that hit the first call to `op`, if one did. `.None` after `truce`.
-    fn settled(op: str) -> Option<Strike>
     /// Stops recording and attacking for the rest of the run.
     fn truce()
+    /// Whether `truce` was called, or no run has begun.
+    fn truced() -> bool
     /// Every call since `begin`, in order.
     fn calls() -> Vec<Call>
     /// The attack under way, as `Options.only` takes it, or `no attack`. A crash ends the whole
@@ -109,13 +109,8 @@ pub layer Plot.Live: Plot {
             next_order(mut s, op, moves)
         }
     }
-    fn settled(op: str) -> Option<Strike> {
-        state.with_mutex { s =>
-            if s.truce { return .None }
-            for c in s.calls { if c.op == op { break c.hit.clone() } } else { .None }
-        }
-    }
     fn truce() { state.with_mutex { s => s.truce = true } }
+    fn truced() -> bool { state.with_mutex { s => s.truce } }
     fn calls() -> Vec<Call> { state.with_mutex { s => s.calls.clone() } }
     fn plan() -> str {
         state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }

@@ -28,9 +28,9 @@ priv fn env_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     let b = std.meta.builder(s)
     let svc = std.meta.declared_use(s, "std.sys.Env")?
     let name = std.meta.local(mut b, "name")
-    let var = call(mut b, svc, "var", ["name"])
-    let var_bytes = call(mut b, svc, "var_bytes", ["name"])
-    let entries = call(mut b, svc, "vars_bytes", [])
+    let var = call(mut b, svc, "var", "name")
+    let var_bytes = call(mut b, svc, "var_bytes", "name")
+    let entries = call(mut b, svc, "vars_bytes", "")
     let ops: Vec<std.meta.ImplFn> = [
         body("var", quote {
             match crip.internal.env_order($name) {
@@ -45,10 +45,10 @@ priv fn env_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
             }
         }),
         body("vars_bytes", quote { crip.internal.env_entries($entries) }),
-        pass(mut b, svc, "arg", ["i"]),
-        pass(mut b, svc, "arg0_bytes", []),
-        pass(mut b, svc, "arg_bytes", ["i"]),
-        pass_fallible(mut b, svc, "hostname", []),
+        pass(mut b, svc, "arg", "i"),
+        pass(mut b, svc, "arg0_bytes", ""),
+        pass(mut b, svc, "arg_bytes", "i"),
+        pass_fallible(mut b, svc, "hostname", ""),
     ]
     layer(b, s, svc, "Env", move ops)?
 }
@@ -75,9 +75,9 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let b = std.meta.builder(s)
     let svc = std.meta.declared_use(s, "std.sys.Process")?
     let cmd = std.meta.local(mut b, "cmd")
-    let run = call(mut b, svc, "run_status", ["cmd"])
-    let self_path = call(mut b, svc, "self_path", [])
-    let kill = call(mut b, svc, "kill", ["pid", "sig"])
+    let run = call(mut b, svc, "run_status", "cmd")
+    let self_path = call(mut b, svc, "self_path", "")
+    let kill = call(mut b, svc, "kill", "pid, sig")
     let ops: Vec<std.meta.ImplFn> = [
         body("run_status", quote {
             match crip.internal.run_order($cmd) {
@@ -88,22 +88,600 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
             }
         }),
         body("self_path", quote {
-            match crip.internal.io_order("Process.self_path", "NotFound", "") {
+            match crip.internal.io_order("Process.self_path", "", "NotFound", "") {
                 crip.Order.Refuse { fault } => fail crip.internal.io_fault("NotFound", fault, ""),
                 _ => $self_path?,
             }
         }),
-        pass(mut b, svc, "pid", []),
+        pass(mut b, svc, "pid", ""),
         body("kill", quote {
-            match crip.internal.io_order("Process.kill", "ESRCH,EPERM", "") {
+            match crip.internal.io_order("Process.kill", "", "ESRCH,EPERM", "") {
                 crip.Order.Refuse { fault } => fail crip.internal.errno_fault("ESRCH,EPERM", fault),
                 _ => $kill?,
             }
         }),
-        pass(mut b, svc, "ignore_sigpipe", []),
-        pass(mut b, svc, "exit", ["code"]),
+        pass(mut b, svc, "ignore_sigpipe", ""),
+        pass(mut b, svc, "exit", "code"),
     ]
     layer(b, s, svc, "Process", move ops)?
+}
+
+/// Writes `layer {T}.Fs`, a rival for `std.sys.Fs`: files go missing or are off limits, the disk
+/// fills up partway through a write, reads come up short, and a change is made but reported failed, as
+/// when a network disk loses the reply.
+///
+/// `read_at` and `write_at` promise the whole length, so they are never shortened. Short reads go
+/// through `read_some_max`, so the layer underneath needs one, as `MemFs` and `SimFs` do. The file
+/// watchers ask for a private permit no rival can pass on, so they are off under this layer.
+@deriver(derive_fs, outputs: ["layer {T}.Fs"], uses: [
+    Plot, Order, std.sys.Fs,
+    crip.internal.io_order, crip.internal.io_fault,
+    std.Option,
+    crip.internal.os_name, crip.internal.half, crip.internal.short,
+    crip.internal.rename_refusals, crip.internal.lock_refusals, crip.internal.open_refusals, crip.internal.read_order,
+    crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed,
+])
+pub trait FsRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_fs(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { fs_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Fs")?
+    let path = std.meta.local(mut b, "path")
+    let from = std.meta.local(mut b, "from")
+    let to = std.meta.local(mut b, "to")
+    let how = std.meta.local(mut b, "how")
+    let max = std.meta.local(mut b, "_max_bytes")
+    let bytes = std.meta.local(mut b, "bytes")
+    let one = std.meta.uint_lit(mut b, 1)
+    let read_text = call(mut b, svc, "read_text", "path")
+    let read_short = call_with(mut b, svc, "read_some_max", "fd, mut into", one)
+    let capped = quote { crip.internal.short($max) }
+    let read_max_short = call_with(mut b, svc, "read_some_max", "_fd, mut _into", capped)
+    let half = quote { $bytes[0..crip.internal.half($bytes)] }
+    let write_half = call_with(mut b, svc, "write_all", "fd", half)
+    let write_at_half = call_with(mut b, svc, "write_at", "fd, at", half)
+    let rename_faults = quote { crip.internal.rename_refusals($from, $to) }
+    let rename_os_faults = quote { crip.internal.rename_refusals(crip.internal.os_name($from), crip.internal.os_name($to)) }
+    let exchange_faults = quote { crip.internal.rename_refusals($(std.meta.local(mut b, "_from")), $(std.meta.local(mut b, "_to"))) }
+    let open_faults = quote { crip.internal.open_refusals($how) }
+    let lock_faults = quote { crip.internal.lock_refusals($how) }
+    let ops: Vec<std.meta.ImplFn> = [
+        body("read_text", quote {
+            match crip.internal.text_order($path) {
+                crip.Order.Refuse { fault } => if crip.internal.text_garbled(fault) {
+                    fail crip.internal.malformed()
+                } else {
+                    fail crip.internal.io_fault("NotFound,Denied,EIO", fault, $path)
+                },
+                _ => $read_text?,
+            }
+        }),
+        shortened(mut b, svc, "Fs.read_some", "read_some", "fd, mut into", read_short, ""),
+        shortened(mut b, svc, "Fs.read_some_max", "read_some_max", "_fd, mut _into, _max_bytes", read_max_short, ""),
+        torn(mut b, svc, "Fs", "write_all", "fd, bytes", write_half, "ENOSPC"),
+        torn(mut b, svc, "Fs", "write_at", "fd, at, bytes", write_at_half, "ENOSPC"),
+        guard_with(mut b, svc, "Fs", "rename", "from, to", "from", rename_faults, "EIO"),
+        guard_with(mut b, svc, "Fs", "rename_os", "from, to", "from:os", rename_os_faults, "EIO"),
+        guard_with(mut b, svc, "Fs", "exchange", "_from, _to", "_from", exchange_faults, "EIO"),
+        guard_with(mut b, svc, "Fs", "lock", "fd, how", "", lock_faults, ""),
+        guard(mut b, svc, "Fs", "read", "path", "path", "NotFound,Denied,EIO", ""),
+        guard(mut b, svc, "Fs", "read_into", "path, mut into", "path", "NotFound,Denied,EIO", ""),
+        guard(mut b, svc, "Fs", "read_into_os", "path, mut into", "path:os", "NotFound,Denied,EIO", ""),
+        guard(mut b, svc, "Fs", "write", "path, bytes", "path", "Denied,ENOSPC", "EIO"),
+        guard(mut b, svc, "Fs", "write_os", "path, bytes", "path:os", "Denied,ENOSPC", "EIO"),
+        guard(mut b, svc, "Fs", "list", "dir", "dir", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "list_lossless", "dir", "dir", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "stat", "path", "path", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "stat_os", "path", "path:os", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "stat_follow_os", "path", "path:os", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "stat_fd", "fd", "", "EIO", ""),
+        guard(mut b, svc, "Fs", "size", "fd", "", "EIO", ""),
+        guard(mut b, svc, "Fs", "exists", "path", "path", "Denied", ""),
+        guard(mut b, svc, "Fs", "exists_os", "path", "path:os", "Denied", ""),
+        guard(mut b, svc, "Fs", "read_link", "path", "path", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "resolve", "path", "path", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "remove", "path", "path", "NotFound,Denied", "EIO"),
+        guard(mut b, svc, "Fs", "remove_os", "path", "path:os", "NotFound,Denied", "EIO"),
+        guard(mut b, svc, "Fs", "remove_tree", "path", "path", "Denied", "EIO"),
+        guard(mut b, svc, "Fs", "create_dir_mode", "path, mode", "path", "Exists,Denied,ENOSPC", "EIO"),
+        guard(mut b, svc, "Fs", "create_dir_mode_os", "path, mode", "path:os", "Exists,Denied,ENOSPC", "EIO"),
+        guard(mut b, svc, "Fs", "make_dir_all", "path", "path", "Denied,ENOSPC", "EIO"),
+        guard(mut b, svc, "Fs", "link_os", "from, to", "to:os", "Exists,Denied", "EIO"),
+        guard(mut b, svc, "Fs", "symlink", "_target, link", "link", "Exists,Denied", "EIO"),
+        guard(mut b, svc, "Fs", "copy_file_with", "from, to, opts", "to", "NotFound,Denied,ENOSPC", "EIO"),
+        guard_with(mut b, svc, "Fs", "open", "path, how", "path", open_faults, ""),
+        guard_with(mut b, svc, "Fs", "open_mode_os", "path, how, mode", "path:os", open_faults, ""),
+        guard(mut b, svc, "Fs", "sync", "fd, how", "", "EIO,ENOSPC", ""),
+        guard(mut b, svc, "Fs", "sync_dir_os", "dir", "dir:os", "EIO", ""),
+        guard(mut b, svc, "Fs", "read_at", "fd, at, len, mut into", "", "EIO", ""),
+        guard(mut b, svc, "Fs", "truncate", "fd, len", "", "EIO", ""),
+        guard(mut b, svc, "Fs", "mmap_ro_os", "path", "path:os", "NotFound,Denied,ENOMEM", ""),
+        guard(mut b, svc, "Fs", "mmap_ro_fd", "fd", "", "ENOMEM", ""),
+        guard(mut b, svc, "Fs", "mmap_shm_ro_fd", "fd", "", "ENOMEM", ""),
+        guard(mut b, svc, "Fs", "set_times", "path, _atime, _mtime", "path", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "set_times_nofollow", "path, _atime, _mtime", "path", "NotFound,Denied", ""),
+        guard(mut b, svc, "Fs", "set_times_fd", "_fd, _atime, _mtime", "", "EPERM", ""),
+        closing(mut b, svc, "Fs", "move fd"),
+        pass(mut b, svc, "temp_seed", "leaf"),
+        body("native_fd", quote { std.Option.None }),
+        body("allow_native_child_mutations", quote { false }),
+    ]
+    layer(b, s, svc, "Fs", move ops)?
+}
+
+/// Writes `layer {T}.Net`, a rival for `std.sys.Net`: connections are refused, reset partway through a
+/// send or closed early, reads and writes come up short, and datagrams are lost or arrive twice. A
+/// connection that is reset or closed stays that way until its socket is closed.
+@deriver(derive_net, outputs: ["layer {T}.Net"], uses: [
+    Plot, Order, std.sys.Net,
+    crip.internal.io_order, crip.internal.io_fault,
+    std.Option,
+    crip.internal.net_order, crip.internal.send_order, crip.internal.recv_order, crip.internal.net_readable,
+    crip.internal.len, crip.internal.half, crip.internal.rest, crip.internal.one_byte, crip.internal.take_a, crip.internal.take_b,
+    crip.internal.datagram_order, crip.internal.addrs_order, crip.internal.no_addrs,
+])
+pub trait NetRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_net(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { net_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn net_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Net")?
+    let fd = std.meta.local(mut b, "fd")
+    let bytes = std.meta.local(mut b, "bytes")
+    let tx = std.meta.local(mut b, "tx")
+    let from = std.meta.local(mut b, "from")
+    let first = std.meta.local(mut b, "a")
+    let second = std.meta.local(mut b, "b")
+    let max = std.meta.local(mut b, "max_bytes")
+    let send = call(mut b, svc, "send", "fd, bytes")
+    let half = quote { $bytes[0..crip.internal.half($bytes)] }
+    let send_half = call_with(mut b, svc, "send", "fd", half)
+    let send_from = call(mut b, svc, "send_from", "fd, tx, from")
+    let byte = quote { crip.internal.one_byte($tx, $from) }
+    let zero = std.meta.uint_lit(mut b, 0)
+    let send_one = std.meta.trait_call(mut b, svc, "send_from", [std.meta.read_arg(fd), std.meta.read_arg(byte), std.meta.read_arg(zero)])
+    let send_both = call(mut b, svc, "send_vectored2", "fd, a, b")
+    let part_a = quote { $first[0..crip.internal.take_a($first)] }
+    let part_b = quote { $second[0..crip.internal.take_b($first, $second)] }
+    let send_part = std.meta.trait_call(mut b, svc, "send_vectored2", [std.meta.read_arg(fd), std.meta.read_arg(part_a), std.meta.read_arg(part_b)])
+    let recv = call(mut b, svc, "recv_upto", "fd, mut into, max_bytes")
+    let one = std.meta.uint_lit(mut b, 1)
+    let recv_short = call_with(mut b, svc, "recv_upto", "fd, mut into", one)
+    let send_to = call(mut b, svc, "send_to", "fd, addr, bytes")
+    let readable = call(mut b, svc, "readable", "fd")
+    let addrs = call(mut b, svc, "local_addrs", "")
+    let ops: Vec<std.meta.ImplFn> = [
+        body("send", quote {
+            match crip.internal.send_order("Net.send", $fd, crip.internal.len($bytes), true) {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("BrokenPipe,ECONNRESET", fault, ""),
+                crip.Order.Lie { fault } => match $send_half? { _ => fail crip.internal.io_fault("ECONNRESET", fault, "") },
+                _ => $send?,
+            }
+        }),
+        body("send_from", quote {
+            match crip.internal.send_order("Net.send_from", $fd, crip.internal.rest($tx, $from), false) {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("BrokenPipe,ECONNRESET", fault, ""),
+                crip.Order.Twist { twist } => $send_one?,
+                _ => $send_from?,
+            }
+        }),
+        body("send_vectored2", quote {
+            match crip.internal.send_order("Net.send_vectored2", $fd, crip.internal.len($first) + crip.internal.len($second), false) {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("BrokenPipe,ECONNRESET", fault, ""),
+                crip.Order.Twist { twist } => $send_part?,
+                _ => $send_both?,
+            }
+        }),
+        body("recv_upto", quote {
+            match crip.internal.recv_order($fd, $max) {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("ECONNRESET", fault, ""),
+                crip.Order.Twist { twist } => if twist == 0 { $recv_short? } else { 0 },
+                _ => $recv?,
+            }
+        }),
+        body("readable", quote { crip.internal.net_readable($fd, $readable?) }),
+        body("send_to", quote {
+            match crip.internal.datagram_order($fd) {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("ENETUNREACH", fault, ""),
+                crip.Order.Twist { twist } => crip.internal.len($bytes),
+                crip.Order.Repeat => match $send_to? { _ => $send_to? },
+                _ => $send_to?,
+            }
+        }),
+        body("local_addrs", quote {
+            match crip.internal.addrs_order() {
+                crip.Order.Twist { twist } => crip.internal.no_addrs(),
+                _ => $addrs?,
+            }
+        }),
+        guard(mut b, svc, "Net", "socket", "family, kind", "", "EMFILE", ""),
+        guard(mut b, svc, "Net", "listen", "addr, options", "", "EADDRINUSE,Denied", ""),
+        guard(mut b, svc, "Net", "connect", "addr, timeout", "", "ECONNREFUSED,TimedOut,EHOSTUNREACH", ""),
+        guard(mut b, svc, "Net", "connect_start", "addr", "", "EHOSTUNREACH,EMFILE", ""),
+        socket_guard(mut b, svc, "connect_finish", "fd", "ECONNREFUSED,TimedOut", ""),
+        socket_guard(mut b, svc, "shutdown_write", "fd", "ENOTCONN", ""),
+        socket_guard(mut b, svc, "bind", "fd, addr", "EADDRINUSE,Denied", ""),
+        socket_guard(mut b, svc, "join_multicast_v4", "_fd, _multiaddr, _interface", "EADDRNOTAVAIL", ""),
+        socket_guard(mut b, svc, "set_mark", "_fd, _mark", "Denied", ""),
+        socket_guard(mut b, svc, "connect_fd", "_fd, _addr", "ECONNREFUSED,TimedOut,EHOSTUNREACH", ""),
+        socket_guard(mut b, svc, "accept", "listener", "ECONNABORTED,EMFILE", ""),
+        socket_guard(mut b, svc, "accept_nonblocking", "listener", "WouldBlock,ECONNABORTED,EMFILE", ""),
+        closing_socket(mut b, svc),
+        pass_fallible(mut b, svc, "set_nonblocking", "fd, on"),
+        pass_fallible(mut b, svc, "local_port", "fd"),
+        pass_fallible(mut b, svc, "recv_from", "fd, mut into, max"),
+        body("native_fd", quote { std.Option.None }),
+        body("try_sendfile_os", quote { std.Option.None }),
+    ]
+    layer(b, s, svc, "Net", move ops)?
+}
+
+/// Writes `layer {T}.Unix`, a rival for `std.sys.Unix`: a socket's path is taken, missing or off
+/// limits, nobody is listening on it, or a caller hangs up before being accepted. Sending and receiving
+/// on the connection goes through `std.sys.Net` or `std.sys.Fs`, so add that rival too.
+@deriver(derive_unix, outputs: ["layer {T}.Unix"], uses: [
+    Plot, Order, std.sys.Unix,
+    crip.internal.io_order, crip.internal.io_fault,
+])
+pub trait UnixRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_unix(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { unix_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn unix_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Unix")?
+    let ops: Vec<std.meta.ImplFn> = [
+        guard(mut b, svc, "Unix", "listen", "path, backlog", "path", "EADDRINUSE,Denied", ""),
+        guard(mut b, svc, "Unix", "listen_with_mode", "path, backlog, mode", "path", "EADDRINUSE,Denied", ""),
+        guard(mut b, svc, "Unix", "connect", "path", "path", "NotFound,Denied,ECONNREFUSED", ""),
+        guard(mut b, svc, "Unix", "accept", "listener", "", "ECONNABORTED,EMFILE", ""),
+        guard(mut b, svc, "Unix", "pair", "", "", "EMFILE", ""),
+        guard(mut b, svc, "Unix", "pair_nonblocking", "", "", "EMFILE", ""),
+        guard(mut b, svc, "Unix", "peer", "fd", "", "ENOTCONN", ""),
+    ]
+    layer(b, s, svc, "Unix", move ops)?
+}
+
+/// Writes `layer {T}.Stdio`, a rival for `std.sys.Stdio`: whatever was reading the output goes away, the
+/// disk it is sent to fills up partway, input comes up short or ends early, and a stream turns out to be
+/// a terminal, or not. Input that ended and output that broke stay that way.
+///
+/// Short reads go through `read_in_max`, so the layer underneath needs one, as `Stdio.Capture` does.
+@deriver(derive_stdio, outputs: ["layer {T}.Stdio"], uses: [
+    Plot, Order, std.sys.Stdio,
+    crip.internal.io_order, crip.internal.io_fault,
+    crip.internal.stdin_order, crip.internal.stdout_order, crip.internal.is_tty,
+    crip.internal.half, crip.internal.short,
+])
+pub trait StdioRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_stdio(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { stdio_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn stdio_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Stdio")?
+    let into_max = std.meta.local(mut b, "_max_bytes")
+    let bytes = std.meta.local(mut b, "bytes")
+    let fd = std.meta.local(mut b, "fd")
+    let one = std.meta.uint_lit(mut b, 1)
+    let read_short = call_with(mut b, svc, "read_in_max", "mut into", one)
+    let capped = quote { crip.internal.short($into_max) }
+    let read_max_short = call_with(mut b, svc, "read_in_max", "mut _into", capped)
+    let half = quote { $bytes[0..crip.internal.half($bytes)] }
+    let is_tty = call(mut b, svc, "is_tty", "fd")
+    let ops: Vec<std.meta.ImplFn> = [
+        stdin(mut b, svc, "read_in", "mut into", read_short),
+        stdin(mut b, svc, "read_in_max", "mut _into, _max_bytes", read_max_short),
+        stdout(mut b, svc, "write_out", half, "<stdout>"),
+        stdout(mut b, svc, "write_err_bytes", half, "<stderr>"),
+        stdout(mut b, svc, "write_err_bytes_no_sigpipe", half, "<stderr>"),
+        pass(mut b, svc, "eprintln", "s"),
+        body("is_tty", quote { crip.internal.is_tty($fd, $is_tty) }),
+    ]
+    layer(b, s, svc, "Stdio", move ops)?
+}
+
+/// Writes `layer {T}.Clock`, a rival for `std.sys.Clock`: the program is paused for an hour between two
+/// readings, sleeps an hour too long, or the wall clock is set back or ahead by one. `now` never runs
+/// backwards, and `sleep` never returns early.
+@deriver(derive_clock, outputs: ["layer {T}.Clock"], uses: [
+    Plot, Order, std.sys.Clock,
+    crip.internal.io_order, crip.internal.io_fault,
+    crip.internal.clock_now, crip.internal.clock_wall, crip.internal.clock_slept,
+])
+pub trait ClockRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_clock(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { clock_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn clock_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Clock")?
+    let now = call(mut b, svc, "now", "")
+    let wall = call(mut b, svc, "wall", "")
+    let sleep = call(mut b, svc, "sleep", "d")
+    let ops: Vec<std.meta.ImplFn> = [
+        body("now", quote { crip.internal.clock_now($now) }),
+        body("wall", quote { crip.internal.clock_wall($wall) }),
+        guard(mut b, svc, "Clock", "zone_offset", "t", "", "NotFound", ""),
+        body("sleep", quote { match $sleep { _ => crip.internal.clock_slept() } }),
+    ]
+    layer(b, s, svc, "Clock", move ops)?
+}
+
+/// Writes `layer {T}.Random`, a rival for `std.sys.Random`: the machine has no randomness to give. The
+/// answer is never shortened, since `bytes` promises exactly `n`.
+@deriver(derive_random, outputs: ["layer {T}.Random"], uses: [
+    Plot, Order, std.sys.Random,
+    crip.internal.io_order, crip.internal.errno_fault,
+])
+pub trait RandomRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_random(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { random_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn random_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Random")?
+    let bytes = call(mut b, svc, "bytes", "n")
+    let ops: Vec<std.meta.ImplFn> = [
+        body("bytes", quote {
+            match crip.internal.io_order("Random.bytes", "", "EIO", "") {
+                crip.Order.Refuse { fault } => fail crip.internal.errno_fault("EIO", fault),
+                _ => $bytes?,
+            }
+        }),
+    ]
+    layer(b, s, svc, "Random", move ops)?
+}
+
+/// Writes `layer {T}.Dns`, a rival for `std.sys.Dns`: a name isn't found, the lookup fails for now or for
+/// good, or the first address answered is a dead one (`dead_first`) with the working ones after it.
+@deriver(derive_dns, outputs: ["layer {T}.Dns"], uses: [
+    Plot, Order, std.sys.Dns,
+    crip.internal.dns_order, crip.internal.dns_fault, crip.internal.dns_dead_first,
+])
+pub trait DnsRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_dns(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { dns_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn dns_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Dns")?
+    let host = std.meta.local(mut b, "host")
+    let resolve = call(mut b, svc, "resolve", "host")
+    let ops: Vec<std.meta.ImplFn> = [
+        body("resolve", quote {
+            match crip.internal.dns_order($host) {
+                crip.Order.Refuse { fault } => fail crip.internal.dns_fault(fault, $host),
+                crip.Order.Twist { twist } => crip.internal.dns_dead_first($resolve?),
+                _ => $resolve?,
+            }
+        }),
+    ]
+    layer(b, s, svc, "Dns", move ops)?
+}
+
+/// Writes `layer {T}.Poll`, a rival for `std.sys.Poll`: a wait ends early with nothing ready, as when a
+/// signal arrives, and the machine runs out of descriptors or memory for watching.
+@deriver(derive_poll, outputs: ["layer {T}.Poll"], uses: [
+    Plot, Order, std.sys.Poll,
+    crip.internal.io_order, crip.internal.io_fault,
+    crip.internal.poll_order, crip.internal.woke_early,
+])
+pub trait PollRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_poll(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { poll_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn poll_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Poll")?
+    let out = std.meta.local(mut b, "out")
+    let wait = call(mut b, svc, "wait", "mut p, mut out, timeout_ns")
+    let ops: Vec<std.meta.ImplFn> = [
+        guard(mut b, svc, "Poll", "open", "", "", "EMFILE", ""),
+        guard(mut b, svc, "Poll", "register", "mut p, fd, token, interest", "", "ENOMEM,ENOSPC", ""),
+        pass_fallible(mut b, svc, "modify", "mut p, fd, token, interest"),
+        pass_fallible(mut b, svc, "deregister", "mut p, fd"),
+        body("wait", quote {
+            match crip.internal.poll_order() {
+                crip.Order.Twist { twist } => crip.internal.woke_early(mut $out),
+                _ => $wait?,
+            }
+        }),
+        closing(mut b, svc, "Poll", "mut p"),
+        pass(mut b, svc, "batch_capacity", ""),
+    ]
+    layer(b, s, svc, "Poll", move ops)?
+}
+
+/// Writes `layer {T}.Signals`, a rival for `std.sys.Signals`: a wait ends early, or a signal is noticed
+/// one call later than it might have been. No signal is ever lost.
+@deriver(derive_signals, outputs: ["layer {T}.Signals"], uses: [
+    Plot, Order, std.sys.Signals,
+    crip.internal.io_order, crip.internal.io_fault,
+    std.Option,
+    crip.internal.signal_order,
+])
+pub trait SignalsRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_signals(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { signals_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn signals_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Signals")?
+    let ops: Vec<std.meta.ImplFn> = [
+        guard(mut b, svc, "Signals", "open", "signals", "", "EMFILE", ""),
+        pass(mut b, svc, "poll_fd", "w"),
+        quiet(mut b, svc, "try_recv", "w"),
+        quiet(mut b, svc, "wait", "w, timeout_ns"),
+        closing(mut b, svc, "Signals", "move w"),
+    ]
+    layer(b, s, svc, "Signals", move ops)?
+}
+
+/// Writes `layer {T}.Tty`, a rival for `std.sys.Tty`: the terminal isn't one, or says it is zero columns
+/// wide, as under many CI runners.
+@deriver(derive_tty, outputs: ["layer {T}.Tty"], uses: [
+    Plot, Order, std.sys.Tty,
+    crip.internal.io_order, crip.internal.io_fault,
+    crip.internal.winsize_order, crip.internal.no_size,
+])
+pub trait TtyRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_tty(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { tty_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn tty_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Tty")?
+    let winsize = call(mut b, svc, "winsize", "fd")
+    let ops: Vec<std.meta.ImplFn> = [
+        body("winsize", quote {
+            match crip.internal.winsize_order() {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("ENOTTY", fault, ""),
+                crip.Order.Twist { twist } => crip.internal.no_size(),
+                _ => $winsize?,
+            }
+        }),
+        guard(mut b, svc, "Tty", "raw_mode", "fd", "", "ENOTTY", ""),
+        guard(mut b, svc, "Tty", "restore", "fd, mode", "", "EIO", ""),
+    ]
+    layer(b, s, svc, "Tty", move ops)?
+}
+
+/// Writes `layer {T}.TlsRoots`, a rival for `std.sys.TlsRoots`: the machine has no root certificates, or
+/// won't let them be read.
+@deriver(derive_tlsroots, outputs: ["layer {T}.TlsRoots"], uses: [
+    Plot, Order, std.sys.TlsRoots,
+    crip.internal.io_order, crip.internal.io_fault,
+])
+pub trait TlsRootsRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_tlsroots(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { tlsroots_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn tlsroots_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.TlsRoots")?
+    let ops: Vec<std.meta.ImplFn> = [
+        guard(mut b, svc, "TlsRoots", "system_roots", "", "", "NotFound,Denied", ""),
+    ]
+    layer(b, s, svc, "TlsRoots", move ops)?
+}
+
+/// Writes `layer {T}.Caps`, a rival for `std.sys.Caps`: an optional feature of the system is missing
+/// (`no`) or switched off (`denied`), and stays so for the run.
+///
+/// `std.sys.Caps` belongs to Blood's foreign-code permission, so your own package must hold it:
+/// `ffi: .Some { value: Ffi { symbols: [] } }` in `package.blood`.
+@deriver(derive_caps, outputs: ["layer {T}.Caps"], uses: [
+    Plot, Order, std.sys.Caps,
+    crip.internal.cap_state,
+])
+pub trait CapsRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_caps(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { caps_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn caps_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.Caps")?
+    let cap = std.meta.local(mut b, "cap")
+    let query = call(mut b, svc, "query", "cap")
+    let ops: Vec<std.meta.ImplFn> = [body("query", quote { crip.internal.cap_state($cap, $query) })]
+    layer(b, s, svc, "Caps", move ops)?
+}
+
+/// Writes `layer {T}.HostTelemetry`, a rival for `std.sys.HostTelemetry`: the host reveals nothing about
+/// itself (`no_signal`), or holds the program to one CPU and is throttling it (`throttled`). Needs the
+/// same permission as [[CapsRival]].
+@deriver(derive_hosttelemetry, outputs: ["layer {T}.HostTelemetry"], uses: [
+    Plot, Order, std.sys.HostTelemetry,
+    crip.internal.telemetry,
+])
+pub trait HostTelemetryRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_hosttelemetry(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { hosttelemetry_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn hosttelemetry_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.sys.HostTelemetry")?
+    let sample = call(mut b, svc, "sample", "")
+    let ops: Vec<std.meta.ImplFn> = [body("sample", quote { crip.internal.telemetry($sample) })]
+    layer(b, s, svc, "HostTelemetry", move ops)?
+}
+
+/// Writes `layer {T}.Log`, a rival for `std.Log`: logging for a target is on when it was off, or off when
+/// it was on, and a span isn't recorded. It catches work that only happens because of a log line.
+@deriver(derive_log, outputs: ["layer {T}.Log"], uses: [
+    Plot, Order, std.Log,
+    std.Option,
+    crip.internal.log_enabled, crip.internal.span_order,
+])
+pub trait LogRival {}
+
+@budget(max_steps: 40000000)
+priv fn derive_log(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { log_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn log_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let svc = std.meta.declared_use(s, "std.Log")?
+    let target = std.meta.local(mut b, "target")
+    let name = std.meta.local(mut b, "name")
+    let enabled = call(mut b, svc, "enabled", "level, target")
+    let begin = call(mut b, svc, "begin_span", "level, target, parent, name, fields")
+    let ops: Vec<std.meta.ImplFn> = [
+        body("enabled", quote { crip.internal.log_enabled($target, $enabled) }),
+        pass(mut b, svc, "emit", "level, target, ctx, msg, fields"),
+        body("begin_span", quote {
+            match crip.internal.span_order($name) {
+                crip.Order.Twist { twist } => std.Option.None,
+                _ => $begin,
+            }
+        }),
+        pass(mut b, svc, "end_span", "move open, status, fields"),
+    ]
+    layer(b, s, svc, "Log", move ops)?
 }
 
 // --- Shared by every derive above
@@ -112,21 +690,166 @@ priv fn body(name: str, value: std.meta.Expr) -> std.meta.ImplFn {
     std.meta.ImplFn { name: name.clone(), overflow: .Default, body: value }
 }
 
-/// `Service.op(params)`, reading each parameter.
-priv fn call(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: Vec<str>) -> std.meta.Expr {
-    let args: Vec<std.meta.CallArg> = []
-    for p in params { args.push(std.meta.read_arg(std.meta.local(mut b, p))) }
+/// `Service.op(params)`, where `params` is written as a call would: `"fd, mut into"`.
+priv fn call(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str) -> std.meta.Expr {
+    std.meta.trait_call(mut b, svc, op, args_of(mut b, params))
+}
+/// The same, with `last` as one more argument.
+priv fn call_with(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, last: std.meta.Expr) -> std.meta.Expr {
+    let args = args_of(mut b, params)
+    args.push(std.meta.read_arg(last))
     std.meta.trait_call(mut b, svc, op, args)
+}
+priv fn args_of(mut b: std.meta.Builder, params: str) -> Vec<std.meta.CallArg> {
+    let args: Vec<std.meta.CallArg> = []
+    if params.is_empty() { return args }
+    for p in params.split(", ") {
+        args.push(if p.starts_with("mut ") {
+            std.meta.inout_arg(std.meta.local(mut b, p.replace("mut ", "")))
+        } else if p.starts_with("move ") {
+            std.meta.CallArg { convention: .Move, value: std.meta.local(mut b, p.replace("move ", "")) }
+        } else {
+            std.meta.read_arg(std.meta.local(mut b, p))
+        })
+    }
+    args
 }
 
 /// An operation passed straight through.
-priv fn pass(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: Vec<str>) -> std.meta.ImplFn {
+priv fn pass(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str) -> std.meta.ImplFn {
     body(op, call(mut b, svc, op, params))
 }
-
-priv fn pass_fallible(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: Vec<str>) -> std.meta.ImplFn {
+priv fn pass_fallible(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str) -> std.meta.ImplFn {
     let value = call(mut b, svc, op, params)
     body(op, std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value }))
+}
+
+/// The parameter an error blames: `"path"`, `"path:os"` for an `OsPath`, or `""` for none.
+priv fn blamed(mut b: std.meta.Builder, what: str) -> std.meta.Expr {
+    if what.is_empty() { return std.meta.str_lit(mut b, "") }
+    let name = std.meta.local(mut b, what.replace(":os", ""))
+    if what.ends_with(":os") { quote { crip.internal.os_name($name) } } else { name }
+}
+
+/// An operation that fails with an `IoError`: one named in `refuse` if it never happened, or in
+/// `lie` if it did. A result that must be used exactly once can't be dropped, so leave `lie` empty.
+priv fn guard(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, what: str, refuse: str, lie: str) -> std.meta.ImplFn {
+    let faults = std.meta.str_lit(mut b, refuse)
+    guard_with(mut b, svc, service, op, params, what, faults, lie)
+}
+priv fn guard_with(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, what: str, refuse: std.meta.Expr, lie: str) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, params)
+    let path = blamed(mut b, what)
+    let label = std.meta.str_lit(mut b, "$service.$op")
+    let lies = std.meta.str_lit(mut b, lie)
+    let ask = quote { crip.internal.io_order($label, $path, $refuse, $lies) }
+    failing(mut b, op, ask, go, go, path, refuse, lie)
+}
+/// A [[guard]] for `std.sys.Net`, labelled with the socket.
+priv fn socket_guard(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, refuse: str, lie: str) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, params)
+    let fd = std.meta.local(mut b, params.split(", ")[0].replace("move ", ""))
+    let path = std.meta.str_lit(mut b, "")
+    let label = std.meta.str_lit(mut b, "Net.$op")
+    let faults = std.meta.str_lit(mut b, refuse)
+    let lies = std.meta.str_lit(mut b, lie)
+    let ask = quote { crip.internal.net_order($label, $fd, $faults, $lies) }
+    failing(mut b, op, ask, go, go, path, faults, lie)
+}
+/// A write of a whole buffer. When it fails, none of it may have landed, or the first half.
+priv fn torn(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, half: std.meta.Expr, fault: str) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, params)
+    let path = std.meta.str_lit(mut b, "")
+    let label = std.meta.str_lit(mut b, "$service.$op")
+    let faults = std.meta.str_lit(mut b, fault)
+    let ask = quote { crip.internal.io_order($label, $path, $faults, $faults) }
+    failing(mut b, op, ask, go, half, path, faults, fault)
+}
+/// `close` gives the handle up whatever it answers, so it can report an error but never be refused.
+priv fn closing(mut b: std.meta.Builder, svc: std.meta.Def, service: str, params: str) -> std.meta.ImplFn {
+    let label = std.meta.str_lit(mut b, "$service.close")
+    closed(mut b, svc, params, quote { crip.internal.io_order($label, "", "", "EIO") })
+}
+priv fn closing_socket(mut b: std.meta.Builder, svc: std.meta.Def) -> std.meta.ImplFn {
+    let fd = std.meta.local(mut b, "fd")
+    closed(mut b, svc, "move fd", quote { crip.internal.net_order("Net.close", $fd, "", "EIO") })
+}
+priv fn closed(mut b: std.meta.Builder, svc: std.meta.Def, params: str, ask: std.meta.Expr) -> std.meta.ImplFn {
+    let go = call(mut b, svc, "close", params)
+    body("close", quote {
+        match $ask {
+            crip.Order.Lie { fault } => match $go? { _ => fail crip.internal.io_fault("EIO", fault, "") },
+            _ => $go?,
+        }
+    })
+}
+/// `done` is what really happens before a lie.
+priv fn failing(mut b: std.meta.Builder, op: str, ask: std.meta.Expr, go: std.meta.Expr, done: std.meta.Expr, path: std.meta.Expr, refuse: std.meta.Expr, lie: str) -> std.meta.ImplFn {
+    let lies = std.meta.str_lit(mut b, lie)
+    if lie.is_empty() {
+        return body(op, quote {
+            match $ask {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault($refuse, fault, $path),
+                _ => $go?,
+            }
+        })
+    }
+    body(op, quote {
+        match $ask {
+            crip.Order.Refuse { fault } => fail crip.internal.io_fault($refuse, fault, $path),
+            crip.Order.Lie { fault } => match $done? { _ => fail crip.internal.io_fault($lies, fault, $path) },
+            _ => $go?,
+        }
+    })
+}
+
+/// A read of an open file that may answer with less than there is.
+priv fn shortened(mut b: std.meta.Builder, svc: std.meta.Def, label: str, op: str, params: str, short: std.meta.Expr, path: str) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, params)
+    let name = std.meta.str_lit(mut b, label)
+    let blame = std.meta.str_lit(mut b, path)
+    body(op, quote {
+        match crip.internal.read_order($name) {
+            crip.Order.Refuse { fault } => fail crip.internal.io_fault("EIO", fault, $blame),
+            crip.Order.Twist { twist } => $short?,
+            _ => $go?,
+        }
+    })
+}
+priv fn stdin(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, short: std.meta.Expr) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, params)
+    let label = std.meta.str_lit(mut b, "Stdio.$op")
+    body(op, quote {
+        match crip.internal.stdin_order($label) {
+            crip.Order.Refuse { fault } => fail crip.internal.io_fault("EIO", fault, "<stdin>"),
+            crip.Order.Twist { twist } => if twist == 0 { $short? } else { 0 },
+            _ => $go?,
+        }
+    })
+}
+priv fn stdout(mut b: std.meta.Builder, svc: std.meta.Def, op: str, half: std.meta.Expr, path: str) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, "bytes")
+    let go_half = call_with(mut b, svc, op, "", half)
+    let label = std.meta.str_lit(mut b, "Stdio.$op")
+    let blame = std.meta.str_lit(mut b, path)
+    body(op, quote {
+        match crip.internal.stdout_order($label) {
+            crip.Order.Refuse { fault } => fail crip.internal.io_fault("BrokenPipe,ENOSPC", fault, $blame),
+            crip.Order.Lie { fault } => match $go_half? { _ => fail crip.internal.io_fault("ENOSPC", fault, $blame) },
+            _ => $go?,
+        }
+    })
+}
+/// A wait for a signal that may answer that there is none yet.
+priv fn quiet(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, params)
+    let label = std.meta.str_lit(mut b, "Signals.$op")
+    body(op, quote {
+        match crip.internal.signal_order($label) {
+            crip.Order.Twist { twist } => std.Option.None,
+            _ => $go?,
+        }
+    })
 }
 
 /// `layer {T}.{name}: Service needs { Service, crip.Plot }`
