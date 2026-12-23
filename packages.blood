@@ -1,0 +1,263 @@
+/// Rivals for services in Blood's own packages. crip doesn't depend on those packages: the function
+/// a derive is written on names the service and its error, and may do nothing else:
+///
+/// ```text
+/// @derive(crip.SqlRival) priv fn foe() needs { sql.Db } fails { sql.Error } {}
+///
+/// provide { sql.sqlite.Memory, foe.Db } { ... }
+/// ```
+///
+/// One function can carry both derives when it names both services.
+namespace crip
+
+/// Writes `layer {T}.Db`, a rival for `sql.Db`: the database is busy, slow or gone, a commit is
+/// made but its reply is lost, and a batch stops halfway. A transaction that loses its connection
+/// stays unusable until it is rolled back.
+@deriver(derive_sql, outputs: ["layer {T}.Db"], uses: [
+    Plot, Order,
+    crip.internal.db_run, crip.internal.db_batch, crip.internal.db_order, crip.internal.db_tx, crip.internal.half_ops,
+])
+pub trait SqlRival {}
+
+@budget(max_steps: 20000000)
+priv fn derive_sql(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { sql_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn sql_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let hint = "write it as `@derive(crip.SqlRival) fn foe() needs { sql.Db } fails { sql.Error } {}`"
+    let u = asks(s)?
+    let svc = named(s, "sql.Db", hint)?
+    let err = named(s, "sql.Error", hint)?
+    let b = std.meta.builder(s)
+
+    let run = call(mut b, svc, "run", "tx, kind, s, params, stmt_id")
+    let batch = call(mut b, svc, "run_batch", "tx, ops")
+    let ops_local = std.meta.local(mut b, "ops")
+    let half = quote { $ops_local[0..crip.internal.half_ops($ops_local)] }
+    let batch_half = call_with(mut b, svc, "run_batch", "tx", half)
+    let script = call(mut b, svc, "exec_script", "s")
+    let begin = call(mut b, svc, "begin", "mode")
+    let commit = call(mut b, svc, "commit", "tx_id")
+    let rollback = call(mut b, svc, "rollback", "tx_id")
+    let savepoint = call(mut b, svc, "run_savepoint", "tx_id, op, seq")
+    let tx = std.meta.local(mut b, "tx")
+    let kind = std.meta.local(mut b, "kind")
+    let sql = std.meta.local(mut b, "s")
+    let id = std.meta.local(mut b, "tx_id")
+
+    // Each list is in the order its `crip.internal` function names them.
+    let lost: Vec<str> = ["Connection", "Busy", "Timeout"]
+    let over: Vec<str> = ["Connection", "Busy", "Timeout", "Transaction"]
+    let unsure: Vec<str> = ["Connection", "Timeout"]
+    let batch_cut = then_fail(mut b, batch_half, raise_unit(mut b, err, ["Busy"]))
+    let batch_lie = then_fail(mut b, batch, raise_unit(mut b, err, unsure))
+    let cut = std.meta.eq_local_uint(mut b, FAULT, 2)
+    let ops: Vec<std.meta.ImplFn> = [
+        pass(mut b, svc, "dialect", ""),
+        body("run", obey(mut b, u, quote { crip.internal.db_run($tx, $kind, $sql) }, quote { $run? }, .{
+            refuse: .Some(raise_unit(mut b, err, over)),
+            lie: .Some(then_fail(mut b, run, raise_unit(mut b, err, unsure))),
+        })),
+        body("run_batch", obey(mut b, u, quote { crip.internal.db_batch($tx, $ops_local) }, quote { $batch? }, .{
+            refuse: .Some(raise_unit(mut b, err, over)),
+            lie: .Some(std.meta.if_expr(mut b, cut, batch_cut, batch_lie)),
+        })),
+        body("exec_script", obey(mut b, u, quote { crip.internal.db_order("Db.exec_script", "Connection,Busy", "Connection") }, quote { $script? }, .{
+            refuse: .Some(raise_unit(mut b, err, ["Connection", "Busy"])),
+            lie: .Some(then_fail(mut b, script, raise_unit(mut b, err, ["Connection"]))),
+        })),
+        body("begin", obey(mut b, u, quote { crip.internal.db_order("Db.begin", "Connection,Busy,Timeout", "") }, quote { $begin? }, .{
+            refuse: .Some(raise_unit(mut b, err, lost)),
+        })),
+        body("commit", obey(mut b, u, quote { crip.internal.db_tx("Db.commit", $id, "Connection,Timeout") }, quote { $commit? }, .{
+            refuse: .Some(raise_unit(mut b, err, over)),
+            lie: .Some(then_fail(mut b, commit, raise_unit(mut b, err, unsure))),
+        })),
+        body("rollback", obey(mut b, u, quote { crip.internal.db_order("Db.rollback", "", "Connection") }, quote { $rollback? }, .{
+            lie: .Some(then_fail(mut b, rollback, raise_unit(mut b, err, ["Connection"]))),
+        })),
+        body("run_savepoint", obey(mut b, u, quote { crip.internal.db_tx("Db.run_savepoint", $id, "") }, quote { $savepoint? }, .{
+            refuse: .Some(raise_unit(mut b, err, over)),
+        })),
+    ]
+    layer(b, s, svc, "Db", move ops)?
+}
+
+/// The local a generated layer keeps its order's number in. `quote` renames its own locals, so
+/// these are built by hand.
+priv const FAULT: str = "crip_fault"
+
+/// What an operation does when attacked; `.None` where it never is.
+@derive(Copy)
+priv struct Arms {
+    priv refuse: Option<std.meta.Expr> = .None,
+    priv lie: Option<std.meta.Expr> = .None,
+    priv twist: Option<std.meta.Expr> = .None,
+}
+
+priv fn asks(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
+    let order = std.meta.declared_use(s, "crip.Order")?
+    Uses { plot: std.meta.declared_use(s, "crip.Plot")?, order, ask: order }
+}
+
+/// `match ask { .Refuse { fault } => .., .Lie { fault } => .., .Twist { .. } => .., _ => go }`
+priv fn obey(mut b: std.meta.Builder, u: Uses, ask: std.meta.Expr, go: std.meta.Expr, arms: Arms) -> std.meta.Expr {
+    let out: Vec<std.meta.MatchArm> = []
+    if arms.refuse is .Some(e) { out.push(std.meta.arm(mut b, order_pat(mut b, u, "Refuse", "fault"), e)) }
+    if arms.lie is .Some(e) { out.push(std.meta.arm(mut b, order_pat(mut b, u, "Lie", "fault"), e)) }
+    if arms.twist is .Some(e) { out.push(std.meta.arm(mut b, order_pat(mut b, u, "Twist", "twist"), e)) }
+    out.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), go))
+    std.meta.match_expr(mut b, ask, out)
+}
+
+/// Makes the call, drops its answer and fails.
+priv fn then_fail(mut b: std.meta.Builder, first: std.meta.Expr, failure: std.meta.Expr) -> std.meta.Expr {
+    quote { match $first? { _ => $failure } }
+}
+
+/// Fails with one of `names`, each a variant of `err` without fields.
+priv fn raise_unit(mut b: std.meta.Builder, err: std.meta.Def, names: Vec<str>) -> std.meta.Expr {
+    let values: Vec<std.meta.Expr> = [variant(mut b, err, n, []) for n in names]
+    raise_one(mut b, values)
+}
+
+/// `if crip_fault == 0 { fail values[0] } else if crip_fault == 1 { .. } else { .. }`
+priv fn raise_one(mut b: std.meta.Builder, values: Vec<std.meta.Expr>) -> std.meta.Expr {
+    let n = values.len()
+    let chain = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: values[n - 1] })
+    for k in 1..n {
+        let i = n - 1 - k
+        let here = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: values[i] })
+        let hit = std.meta.eq_local_uint(mut b, FAULT, i)
+        chain = std.meta.if_expr(mut b, hit, here, chain)
+    }
+    chain
+}
+
+priv fn variant(mut b: std.meta.Builder, ty: std.meta.Def, name: str, move fields: Vec<std.meta.FieldInit>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty, type_args: [], variant: name.clone(), fields })
+}
+
+/// The service or error called `path` in the derived function's `needs` or `fails`.
+priv fn named(s: std.meta.Schema, path: str, hint: str) -> std.meta.Def fails { std.meta.Refused } {
+    if std.meta.def_info(s, s.target).shape is .Fn { sig, .. } {
+        for d in sig.needs { if std.meta.def_info(s, d).path == path { return d } }
+        for d in sig.fails { if std.meta.def_info(s, d).path == path { return d } }
+    }
+    fail refuse("", "this must be a function that names `$path`: $hint")
+}
+
+/// Writes `layer {T}.Client`, a rival for `http.Client`: the server can't be reached, the request is
+/// carried out but its reply is lost, and a body arrives in small pieces or breaks off.
+///
+/// A lie sends the request with `execute_all`, since a derive can't close the body `open` answers
+/// with. Replies the server chooses to give, such as a 503, are for your fake to script.
+@deriver(derive_http, outputs: ["layer {T}.Client"], uses: [
+    Plot, Order,
+    crip.internal.http_order, crip.internal.http_body, crip.internal.http_closed, crip.internal.http_batch,
+    crip.internal.short, crip.internal.count, crip.internal.first_unsent, crip.internal.first_lost,
+])
+pub trait HttpRival {}
+
+@budget(max_steps: 20000000)
+priv fn derive_http(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { http_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn http_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let hint = "write it as `@derive(crip.HttpRival) fn foe() needs { http.Client } fails { http.ClientError } {}`"
+    let u = asks(s)?
+    let svc = named(s, "http.Client", hint)?
+    let err = named(s, "http.ClientError", hint)?
+    let b = std.meta.builder(s)
+
+    let req = std.meta.local(mut b, "req")
+    let reqs = std.meta.local(mut b, "reqs")
+    let max = std.meta.local(mut b, "max_bytes")
+    let in_flight = std.meta.local(mut b, "max_in_flight")
+    let method = std.meta.field_expr(mut b, req, "method")
+    let url = std.meta.field_expr(mut b, req, "url")
+    let first = quote { $reqs[0] }
+    let first_method = std.meta.field_expr(mut b, first, "method")
+    let first_url = std.meta.field_expr(mut b, first, "url")
+
+    let no_answer = http_error(mut b, s, err, .Some((method, url)), "Connect", "")?
+    let too_slow = http_error(mut b, s, err, .Some((method, url)), "Timeout", "Connect")?
+    let reply_late = http_error(mut b, s, err, .Some((method, url)), "Timeout", "Header")?
+    let reply_lost = http_error(mut b, s, err, .Some((method, url)), "Transport", "")?
+    let broke_off = http_error(mut b, s, err, .None, "BodyRead", "")?
+    let stalled = http_error(mut b, s, err, .None, "Timeout", "Idle")?
+    let first_no_answer = http_error(mut b, s, err, .Some((first_method, first_url)), "Connect", "")?
+    let first_reply_lost = http_error(mut b, s, err, .Some((first_method, first_url)), "Transport", "")?
+
+    let open = call(mut b, svc, "open", "req")
+    let again = std.meta.copy_expr(mut b, req)
+    let alone = std.meta.trait_call(mut b, svc, "execute_all", [std.meta.read_arg(quote { [$again] }), std.meta.read_arg(std.meta.uint_lit(mut b, 1))])
+    let read = call(mut b, svc, "read_body", "mut handle, max_bytes")
+    let read_short = call_with(mut b, svc, "read_body", "mut handle", quote { crip.internal.short($max) })
+    let close = call(mut b, svc, "close_body", "move handle")
+    let all = call(mut b, svc, "execute_all", "reqs, max_in_flight")
+    let rest = quote { $reqs[1..crip.internal.count($reqs)] }
+    let all_but_first = std.meta.trait_call(mut b, svc, "execute_all", [std.meta.read_arg(rest), std.meta.read_arg(in_flight)])
+
+    let ops: Vec<std.meta.ImplFn> = [
+        body("open", obey(mut b, u, quote { crip.internal.http_order($method, $url) }, quote { $open? }, .{
+            refuse: .Some(raise_one(mut b, [no_answer, too_slow])),
+            lie: .Some(quote { match $alone { _ => $(raise_one(mut b, [reply_late, reply_lost])) } }),
+        })),
+        body("read_body", obey(mut b, u, quote { crip.internal.http_body() }, quote { $read? }, .{
+            refuse: .Some(raise_one(mut b, [broke_off, stalled])),
+            twist: .Some(quote { $read_short? }),
+        })),
+        body("close_body", quote { match crip.internal.http_closed() { _ => $close? } }),
+        body("execute_all", obey(mut b, u, quote { crip.internal.http_batch($reqs) }, all, .{
+            refuse: .Some(quote { crip.internal.first_unsent($all_but_first, $first_no_answer) }),
+            lie: .Some(quote { crip.internal.first_lost($all, $first_reply_lost) }),
+        })),
+    ]
+    layer(b, s, svc, "Client", move ops)?
+}
+
+/// `http.ClientError.Request` of `kind`, a variant of `http.RequestError`, about the request with
+/// this method and address. `phase` says what timed out.
+priv fn http_error(mut b: std.meta.Builder, s: std.meta.Schema, err: std.meta.Def, about: Option<(std.meta.Expr, std.meta.Expr)>, kind: str, phase: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let request = fields_of(s, err, "Request")?
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in request {
+        let value = match f.name {
+            "kind" => {
+                let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, f.ty) else { fail refuse("", "`http.ClientError` has changed; crip needs an update") }
+                let inner: Vec<std.meta.FieldInit> = []
+                for g in fields_of(s, def, kind)? {
+                    let v = if g.name == "phase" {
+                        let std.meta.TyNode.Named { def: phases, .. } = std.meta.ty_node(s, g.ty) else { fail refuse("", "`http.TimeoutPhase` has changed; crip needs an update") }
+                        variant(mut b, phases, phase, [])
+                    } else {
+                        fill(mut b, s, no_params(), g.name, g.ty, 0)?
+                    }
+                    inner.push(std.meta.FieldInit { name: g.name.clone(), value: v })
+                }
+                variant(mut b, def, kind, move inner)
+            },
+            "method" => match about { .Some((m, _)) => std.meta.copy_expr(mut b, m), .None => fill(mut b, s, no_params(), f.name, f.ty, 0)? },
+            "url" => match about { .Some((_, u)) => std.meta.copy_expr(mut b, u), .None => std.meta.str_lit(mut b, "") },
+            _ => fill(mut b, s, no_params(), f.name, f.ty, 0)?,
+        }
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+    }
+    variant(mut b, err, "Request", move inits)
+}
+
+priv fn fields_of(s: std.meta.Schema, def: std.meta.Def, name: str) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    if info.shape is .Enum { variants, .. } {
+        for v in variants { if v.name == name { return v.fields.clone() } }
+    }
+    fail refuse("", "`${info.path}` has no `$name`; crip needs an update")
+}
+
+/// A signature whose arguments can't fill anything in.
+priv fn no_params() -> std.meta.FnSig {
+    std.meta.FnSig { name: "", params: [], return_type: std.meta.Ty { id: 0 }, fails: [], needs: [] }
+}

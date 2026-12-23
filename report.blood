@@ -41,6 +41,7 @@ priv fn problem_text(p: Problem) -> str {
     match p {
         .BrokenAlready { rule } => "BROKEN WITHOUT ANY ATTACK: $rule",
         .NoCalls => "NOTHING ATTACKED: no call went through a rival. Is `YourService.Rival` in the scene's `provide`?",
+        .NoTarget { text } => "NOTHING ATTACKED: no call's name contains `target`, \"$text\"",
         .BadReplay { text } => "BAD REPLAY: \"$text\" isn't an attack like \"1:lie:Timeout\"",
         .Drifted { plan } => "DRIFTED: \"${plan_text(plan)}\" didn't land. The scene must make the same calls every run, so give it fresh state and no threads or real clock",
         .OutOfRuns { left } => "STOPPED EARLY: ${count(left, "attack")} left to try. Raise `max_runs` or lower `depth`",

@@ -1,0 +1,122 @@
+/// Called by the layers `crip.SqlRival` and `crip.HttpRival` generate. Not for direct use.
+///
+/// These can't name another package's types, so they read them as text.
+namespace crip
+
+/// Asks about a call that no transaction governs.
+pub fn crip.internal.db_order(op: str, refuse: str, lie: str) -> Order needs { Plot } {
+    Plot.order(op, Moves { refuse: names(refuse), lie: names(lie) })
+}
+
+/// One statement. Inside a transaction a lie would change nothing, since losing the connection undoes
+/// the statement either way.
+pub fn crip.internal.db_run<T: std.Show, K: std.Show>(tx: T, kind: K, sql: str) -> Order needs { Plot } {
+    let scope = tx_of("$tx")
+    let writes = !"$kind".ends_with("Query")
+    let lie: Vec<str> = if scope.is_empty() && writes { ["Connection", "Timeout"] } else { [] }
+    in_tx("Db.run", scope, brief(sql), Moves { refuse: ["Connection", "Busy", "Timeout"], lie })
+}
+
+/// A batch. Outside a transaction it can also stop halfway, keeping what it had done.
+pub fn crip.internal.db_batch<T: std.Show, Op>(tx: T, ops: [Op]) -> Order needs { Plot } {
+    let scope = tx_of("$tx")
+    let len = ops.len()
+    let lie: Vec<str> = []
+    if scope.is_empty() && len > 0 { lie = ["Connection", "Timeout"] }
+    if scope.is_empty() && len > 1 { lie.push("Busy") }
+    in_tx("Db.run_batch", scope, "$len statements", Moves { refuse: ["Connection", "Busy", "Timeout"], lie })
+}
+
+/// A commit or savepoint of transaction `id`.
+pub fn crip.internal.db_tx(op: str, id: u64, lie: str) -> Order needs { Plot } {
+    in_tx(op, "$id", "", Moves { refuse: ["Connection", "Busy", "Timeout"], lie: names(lie) })
+}
+
+/// How many of its operations a batch finishes before it stops halfway.
+pub fn crip.internal.half_ops<Op>(ops: [Op]) -> u64 { ops.len() / 2 }
+
+/// `"3"` for a transaction scope that prints as `TxScope.In { 0: 3 }`, or `""` outside one.
+priv fn tx_of(scope: str) -> str {
+    let out = ""
+    for part in scope.split(" ") {
+        let id: Option<u64> = try std.num.parse_u64(part)
+        if id is .Some(_) { out = part.clone() }
+    }
+    out
+}
+
+/// Asks about a call inside transaction `scope`. Once its connection is lost or it times out, the
+/// transaction is over, and every later call answers `Transaction`, the last error in each list.
+priv fn in_tx(op: str, scope: str, what: str, moves: Moves) -> Order needs { Plot } {
+    if scope.is_empty() { return Plot.order(label(op, what), moves) }
+    let mark = "[tx $scope]"
+    let name = label("$op$mark", what)
+    if !Plot.truced() {
+        for c in Plot.calls() {
+            if c.op.contains(mark) && c.hit is .Some(p) && p.attack is .Refuse && p.fault != "Busy" {
+                let _ = Plot.order(name, Moves {})
+                return .Refuse { fault: moves.refuse.len() }
+            }
+        }
+    }
+    Plot.order(name, moves)
+}
+
+/// The start of a statement on one line, to recognise it by.
+priv fn brief(sql: str) -> str {
+    let words = std.text.join([w.clone() for w in sql.replace("\n", " ").split(" ") if !w.is_empty()], " ")
+    let end = 45
+    while end < words.len() && !words.is_char_boundary(end) { end += 1 }
+    if words.len() <= 48 { words } else { "${words[0..end]}..." }
+}
+
+/// One request. A lost reply to a `GET` or `HEAD` is the same to the server as no request at all.
+pub fn crip.internal.http_order<M: std.Show>(method: M, url: str) -> Order needs { Plot } {
+    let verb = verb_of("$method")
+    let lie: Vec<str> = if verb == "Get" || verb == "Head" { [] } else { ["Timeout", "Transport"] }
+    Plot.order("Client.open($verb $url)", Moves { refuse: ["Connect", "Timeout"], lie })
+}
+
+/// One piece of a body. A body that breaks off stays broken.
+pub fn crip.internal.http_body() -> Order needs { Plot } {
+    let op = "Client.read_body"
+    let broken = standing(op, "Client.close_body")
+    let refuse: Vec<str> = ["BodyRead", "Timeout"]
+    if (try refuse.index_of(broken)) is .Ok(fault) {
+        let _ = Plot.order(op, Moves {})
+        return .Refuse { fault }
+    }
+    Plot.order(op, Moves { refuse, twist: ["short"] })
+}
+
+pub fn crip.internal.http_closed() -> Order needs { Plot } { Plot.order("Client.close_body", Moves {}) }
+
+/// Several requests at once, the first of which fails alone.
+pub fn crip.internal.http_batch<Req>(reqs: [Req]) -> Order needs { Plot } {
+    let moves = if reqs.len() == 0 { Moves {} } else { Moves { refuse: ["Connect"], lie: ["Transport"] } }
+    Plot.order("Client.execute_all(${count(reqs.len(), "request")})", moves)
+}
+
+pub fn crip.internal.count<T>(items: [T]) -> u64 { items.len() }
+
+/// The answers to all requests but the first, which was never sent.
+pub fn crip.internal.first_unsent<T, E>(move rest: Vec<Result<T, E>>, move why: E) -> Vec<Result<T, E>> {
+    let out: Vec<Result<T, E>> = [.Err(why)]
+    for r in move rest { out.push(move r) }
+    out
+}
+
+/// The answers to all requests, the first of which was lost on the way back.
+pub fn crip.internal.first_lost<T, E>(move all: Vec<Result<T, E>>, move why: E) -> Vec<Result<T, E>> {
+    let out: Vec<Result<T, E>> = [.Err(why)]
+    let at: u64 = 0
+    for r in move all { if at > 0 { out.push(move r) }; at += 1 }
+    out
+}
+
+/// `Post` for a method that prints as `Method.Post`.
+priv fn verb_of(method: str) -> str {
+    let out = ""
+    for part in method.split(".") { out = part.clone() }
+    out
+}

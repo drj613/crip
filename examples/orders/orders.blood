@@ -1,0 +1,42 @@
+/// Two jobs that go wrong when a reply is lost: moving money in a database, and charging a card
+/// over HTTP. Each has a naive version and one that survives.
+namespace orders
+
+pub const TABLES: str = "CREATE TABLE account(id INTEGER PRIMARY KEY, cents INTEGER NOT NULL);
+CREATE TABLE transfer(id TEXT PRIMARY KEY);
+INSERT INTO account VALUES (1, 100), (2, 0)"
+
+/// Tries again when it fails. A commit can work and still report failure, so this can pay twice.
+pub fn pay_naive() needs { sql.Db } fails { sql.Error } {
+    if (try move_money()) is .Err(_) { move_money()? }
+}
+priv fn move_money() needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx =>
+        let _ = tx.exec(sql"UPDATE account SET cents = cents - 10 WHERE id = 1")?
+        let _ = tx.exec(sql"UPDATE account SET cents = cents + 10 WHERE id = 2")?
+    }?
+}
+
+/// Records the transfer's id in the same transaction, so a second try finds it already done.
+pub fn pay_once(id: str) needs { sql.Db } fails { sql.Error } {
+    if (try move_money_once(id)) is .Err(_) { move_money_once(id)? }
+}
+priv fn move_money_once(id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx =>
+        if tx.exec(sql"INSERT INTO transfer VALUES ($id) ON CONFLICT DO NOTHING")? == 1 {
+            let _ = tx.exec(sql"UPDATE account SET cents = cents - 10 WHERE id = 1")?
+            let _ = tx.exec(sql"UPDATE account SET cents = cents + 10 WHERE id = 2")?
+        }
+    }?
+}
+
+/// Sends the charge again when it fails. The first one may have gone through.
+pub fn charge_naive(order: str) needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post("https://pay.test/charge").with_text_body(order)
+    if (try http.Client.execute(req)) is .Err(_) { let _ = http.Client.execute(req)? }
+}
+
+/// Leaves a failed charge for someone to look into.
+pub fn charge_once(order: str) needs { http.Client } fails { http.ClientError } {
+    let _ = http.Client.execute(http.ClientRequest.post("https://pay.test/charge").with_text_body(order))?
+}

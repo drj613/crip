@@ -2,7 +2,7 @@
 
 Systematic fault injection for Blood. It turns the services your code depends on against it, one call
 at a time, and tells you which attack broke it. It works on services you write, and comes with rivals
-for Blood's own: files, network, clock, environment, processes and the rest.
+for Blood's own: files, network, clock, processes and the rest, plus SQL databases and HTTP clients.
 
 ```text
 crip: naive checkout: 1 call, 4 attacks, 2 broke it
@@ -19,13 +19,14 @@ crip: naive checkout: 1 call, 4 attacks, 2 broke it
 
 ## Install
 
-Push this folder to a Git repository, tag it, then in your project:
+In your project:
 
 ```sh
 blood pkg add github:drj613/crip@v0.2.0
 ```
 
-It needs no capabilities. To try the example here, run `blood test`.
+It needs no capabilities. To try the examples here, clone this repository and run `blood pkg fetch`,
+then `blood test`.
 
 ## Use it
 
@@ -86,9 +87,12 @@ empty strings and lists, or an enum's first variant.
 |---|---|---|
 | `depth` | `1` | Calls attacked per run. `2` also attacks your recovery, such as the retry. |
 | `honest` | `[]` | Errors never used to lie. A `Declined` payment really wasn't taken; a `Timeout` may have been. |
+| `target` | `""` | Attacks only calls whose name contains this, such as `"Fs.write"` or `"/orders.json"`. For code that makes too many calls to attack them all. |
 | `only` | `""` | Replays one attack from a report. |
 | `max_runs` | `10_000` | Stops there, and fails, if attacks are left. |
 | `max_calls` | `1_000` | Traps when one run makes more calls, as an endless retry does. |
+
+To see how many calls and attacks a siege made even when it passes, print `report.render()`.
 
 `assert_survived` also fails when nothing was attacked, when a rule was broken before any attack,
 when attacks were left untried, and when a scene made different calls from one run to the next.
@@ -164,9 +168,48 @@ Some of Blood's helpers skip the service and ask for a private permit that no ri
 `std.sys.run_bytes`, `spawn_io` and the others that start programs without `run_status` fail `Denied`
 under a `ProcessRival` layer, and file watchers are off under an `FsRival` one.
 
+## Databases and HTTP
+
+Rivals for `sql.Db` and `http.Client` go on an empty function that names the service and its error.
+crip doesn't depend on either package, so your project needs only the ones it already uses:
+
+```blood
+@derive(crip.SqlRival, crip.HttpRival)
+priv fn foe() needs { sql.Db, http.Client } fails { sql.Error, http.ClientError } {}
+
+test "a payment tried twice is paid once" {
+    provide { crip.Plot.Live } {
+        crip.assault("payment", .{ depth: 2 }) {
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+                sql.exec_script(TABLES) ?? ()
+                provide { foe.Db } {
+                    pay_once("t1") ?? ()
+                    crip.Plot.truce()
+                    audit()
+                }
+            }
+        }.assert_survived()
+    }
+}
+```
+
+| Derive | What goes wrong |
+|---|---|
+| `SqlRival` | The database is busy, slow or gone. A commit works but its reply is lost. A batch stops halfway (`lie` with `Busy`). After `Connection` or `Timeout`, a transaction answers `Transaction` until it is rolled back. |
+| `HttpRival` | The server can't be reached. It carries out the request but its reply is lost. A body comes in small pieces (`short`) or breaks off. In a batch, the first request fails alone. |
+
+- The function can name just one service, with just that derive. `blood lint` may advise that its
+  `needs` and `fails` are unused.
+- A lost reply to a `GET`, a query, or a statement inside a transaction isn't tried, since nothing
+  would have changed.
+- `HttpRival` never makes up a reply. Script a 503 with `http.Client.Stub`.
+- To check a layer that retries, such as `http.Client.Retry`, provide it after the rival.
+
+`examples/orders` has a payment and a card charge, each written naively and safely.
+
 ## Services you don't own
 
-You can't put `@derive(crip.Rival)` on another package's service, but you can write its rival by hand:
+For any other package's service, write the rival by hand:
 
 ```blood
 priv layer Mail.Rival: post.Mail needs { post.Mail, crip.Plot } {

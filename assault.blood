@@ -9,6 +9,9 @@ pub struct Options {
     /// Errors that always tell the truth, so are never used to lie. A payment that answers
     /// `Declined` really wasn't taken; one that answers `Timeout` may have been.
     pub honest: Vec<str> = [],
+    /// Attacks only calls whose name contains this, such as `"Fs.write"` or `"/orders.json"`, for code
+    /// that makes too many calls to attack them all.
+    pub target: str = "",
     /// Runs one attack from an earlier report, such as `"1:lie:Timeout"`, instead of all of them.
     pub only: str = "",
     /// Stops after this many runs. Stopping early fails `assert_survived`.
@@ -32,6 +35,8 @@ pub enum Problem {
     BrokenAlready { rule: str },
     /// No call went through a rival, so there was nothing to attack.
     NoCalls,
+    /// No call matched `Options.target`.
+    NoTarget { text: str },
     /// `Options.only` isn't an attack.
     BadReplay { text: str },
     /// Following the same plan, the run made different calls, so it depends on something else:
@@ -133,6 +138,10 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
             s.report.problem = .Some(.NoCalls)
             return
         }
+        if !s.replaying && for c in calls { if c.op.contains(options.target) { break false } } else { true } {
+            s.report.problem = .Some(.NoTarget { text: options.target.clone() })
+            return
+        }
     } else {
         s.report.attacks += 1
     }
@@ -143,6 +152,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
     if s.replaying || plan.len() >= options.depth { return }
     let from = if plan.is_empty() { 0 } else { plan[plan.len() - 1].at }
     for i in from..calls.len() {
+        if !calls[i].op.contains(options.target) { continue }
         for next in attacks_on(calls[i], i + 1, options.honest) {
             let longer = plan.clone()
             longer.push(next.clone())

@@ -213,6 +213,24 @@ test "honest errors are refused but never used to lie" {
     }
 }
 
+test "a target limits the attacks to matching calls, and must match something" {
+    provide { Plot.Live } {
+        let r = assault("aimed", .{ target: "load" }) { twice() }
+        assert r.calls == 2 && r.survived()
+        assert r.attacks > 0 && r.attacks < assault("all", .{}) { twice() }.attacks
+        let missed = assault("missed", .{ target: "laod" }) { twice() }
+        assert !missed.survived() && missed.attacks == 0
+        assert missed.render().contains("no call's name contains `target`, \"laod\"")
+    }
+}
+priv fn twice() -> Option<str> needs { Plot } {
+    provide { Tally.Live, Store.Fake, Store.Rival } {
+        let _: Option<str> = try Store.load("/a")
+        Store.ping()
+        .None
+    }
+}
+
 test "only replays a single attack" {
     provide { Plot.Live } {
         let r = assault("load", .{ only: "1:lie:Trouble.Busy" }) {

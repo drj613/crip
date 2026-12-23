@@ -1,4 +1,10 @@
 Workspace {
     toolchain: "0.0.21"
-    members: [".", "examples/checkout"]
+    members: [".", "examples/checkout", "examples/orders"]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

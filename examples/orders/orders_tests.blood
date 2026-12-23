@@ -1,0 +1,167 @@
+namespace orders
+
+@derive(crip.SqlRival, crip.HttpRival)
+priv fn foe() needs { sql.Db, http.Client } fails { sql.Error, http.ClientError } {}
+
+// ---- Money in a database ----
+
+/// What is wrong with the two accounts, which start with 100 and 0, after a payment of 10.
+priv fn audit() -> Option<str> needs { sql.Db } {
+    let from = sql"SELECT cents FROM account WHERE id = 1".scalar<i64>() ?? -1
+    let to = sql"SELECT cents FROM account WHERE id = 2".scalar<i64>() ?? -1
+    if from + to != 100 { .Some("money vanished") } else if from < 90 { .Some("paid twice") } else { .None }
+}
+
+test "a payment tried again after a lost reply is paid twice" {
+    provide { crip.Plot.Live } {
+        let r = crip.assault("naive payment", .{}) {
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+                sql.exec_script(TABLES) ?? ()
+                provide { foe.Db } {
+                    pay_naive() ?? ()
+                    crip.Plot.truce()
+                    audit()
+                }
+            }
+        }
+        assert [(f.rule.clone(), crip.plan_text(f.plan)) for f in r.findings] == [
+            ("paid twice", "4:lie:Connection"),
+            ("paid twice", "4:lie:Timeout"),
+        ]
+        assert r.findings[0].calls[1].op == "Db.run[tx 1](UPDATE account SET cents = cents - 10 WHERE i...)"
+    }
+}
+
+test "a payment that records its id is paid once, even when its second try is attacked" {
+    provide { crip.Plot.Live } {
+        crip.assault("payment with an id", .{ depth: 2 }) {
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+                sql.exec_script(TABLES) ?? ()
+                provide { foe.Db } {
+                    pay_once("t1") ?? ()
+                    crip.Plot.truce()
+                    audit()
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "a transaction that loses its connection is over, and one that finds a lock isn't" {
+    provide { crip.Plot.Live } {
+        for (fault, after) in [("Connection", "Transaction"), ("Timeout", "Transaction"), ("Busy", "fine")] {
+            crip.Plot.begin([.{ at: 2, attack: .Refuse, fault: fault.clone() }], 100)
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+                let id = sql.Db.begin(.Deferred)?
+                assert (try sql.Db.run(.In(id), .Exec, "CREATE TABLE a(n INTEGER)", [], 0)) is .Err(_)
+                let saw = match try sql.Db.commit(id) { .Ok(_) => "fine", .Err(e) => if e is .Transaction { "Transaction" } else { "other" } }
+                assert saw == after
+                if after != "fine" { sql.Db.rollback(id)? }
+                // The next transaction starts afresh.
+                sql.Db.commit(sql.Db.begin(.Deferred)?)?
+            }
+        }
+    }
+}
+
+priv fn rows() -> i64 needs { sql.Db } { sql"SELECT count(*) FROM a".scalar<i64>() ?? -1 }
+
+test "a batch can stop halfway, and a statement's reply can be lost" {
+    provide { crip.Plot.Live } {
+        let cases: Vec<(str, i64)> = [("Busy", 1), ("Connection", 2), ("Timeout", 2)]
+        for (fault, left) in cases {
+            crip.Plot.begin([.{ at: 2, attack: .Lie, fault: fault.clone() }], 100)
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+                sql.exec_script("CREATE TABLE a(n INTEGER)")?
+                let b = sql.batch()
+                let _ = b.exec(sql"INSERT INTO a VALUES (1)")
+                let _ = b.exec(sql"INSERT INTO a VALUES (2)")
+                assert (try b.run()) is .Err(_)
+                assert rows() == left
+            }
+        }
+        crip.Plot.begin([.{ at: 2, attack: .Lie, fault: "Timeout" }], 100)
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+            sql.exec_script("CREATE TABLE a(n INTEGER)")?
+            assert (try sql"INSERT INTO a VALUES (1)".exec()) is .Err(.Timeout)
+            assert rows() == 1
+            // Reading again changes nothing, so a lost answer is never tried as a lie.
+            assert crip.Plot.calls()[2].moves.lie.is_empty()
+        }
+    }
+}
+
+// ---- A card charged over HTTP ----
+
+priv fn paid() -> Option<str> needs { http.ClientStubCtrl } {
+    let n = http.ClientStubCtrl.request_count()
+    if n > 1 { .Some("charged $n times") } else if http.ClientStubCtrl.open_body_count() > 0 { .Some("left a reply open") } else { .None }
+}
+
+test "a charge sent again after a lost reply is taken twice" {
+    provide { crip.Plot.Live } {
+        let r = crip.assault("naive charge", .{}) {
+            provide { http.Client.Stub(.empty()), foe.Client } {
+                http.ClientStubCtrl.on_post("/charge", 200, "ok")
+                charge_naive("order-1") ?? ()
+                crip.Plot.truce()
+                paid()
+            }
+        }
+        assert [crip.plan_text(f.plan) for f in r.findings] == ["1:lie:Timeout", "1:lie:Transport", "2:refuse:BodyRead", "2:refuse:Timeout"]
+        assert r.findings[0].calls[0].op == "Client.open(Post https://pay.test/charge)"
+    }
+}
+
+test "a charge left alone is taken once" {
+    provide { crip.Plot.Live } {
+        crip.assault("careful charge", .{ depth: 2 }) {
+            provide { http.Client.Stub(.empty()), foe.Client } {
+                http.ClientStubCtrl.on_post("/charge", 200, "ok")
+                charge_once("order-1") ?? ()
+                crip.Plot.truce()
+                paid()
+            }
+        }.assert_survived()
+    }
+}
+
+test "a refused request is never sent, names its address, and a body can come in pieces" {
+    provide { crip.Plot.Live } {
+        let url = "https://pay.test/list"
+        crip.Plot.begin([.{ at: 1, attack: .Refuse, fault: "Connect" }], 100)
+        provide { http.Client.Stub(.empty()), foe.Client } {
+            http.ClientStubCtrl.on_get("/list", 200, "one two")
+            match try http.Client.get(url) {
+                .Err(.Request { method, url: about, kind }) => assert method is .Get && about == url && kind is .Connect { .. },
+                _ => assert false,
+            }
+            assert http.ClientStubCtrl.request_count() == 0
+            // A lost answer to a GET is no different from one never sent.
+            assert crip.Plot.calls()[0].moves.lie.is_empty()
+        }
+        crip.Plot.begin([.{ at: 2, attack: .Twist, fault: "short" }], 100)
+        provide { http.Client.Stub(.empty()), foe.Client } {
+            http.ClientStubCtrl.on_get("/list", 200, "one two")
+            assert http.Client.get(url)?.body == std.bytes.of_str("one two")
+            assert crip.Plot.calls().len() == 4
+        }
+    }
+}
+
+test "one request of several can fail alone, unsent or with its reply lost" {
+    provide { crip.Plot.Live } {
+        let cases: Vec<(crip.Attack, str, u64)> = [(.Refuse, "Connect", 1), (.Lie, "Transport", 2)]
+        for (attack, fault, sent) in cases {
+            crip.Plot.begin([.{ at: 1, attack, fault: fault.clone() }], 100)
+            provide { http.Client.Stub(.empty()), foe.Client } {
+                http.ClientStubCtrl.on_post("/a", 200, "a")
+                http.ClientStubCtrl.on_post("/b", 200, "b")
+                let out = http.Client.execute_all([http.ClientRequest.post("https://x.test/a"), http.ClientRequest.post("https://x.test/b")], 0)
+                assert out.len() == 2 && out[0] is .Err(_)
+                match out[1] { .Ok(r) => assert r.body == std.bytes.of_str("b"), .Err(_) => assert false }
+                assert http.ClientStubCtrl.request_count() == sent
+            }
+        }
+    }
+}

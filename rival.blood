@@ -112,29 +112,29 @@ priv fn op_body(mut b: std.meta.Builder, s: std.meta.Schema, u: Uses, service: s
     let arms: Vec<std.meta.MatchArm> = []
     if faults.len() > 0 {
         let refuse_body = fail_chain(mut b, s, sig, faults)?
-        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Refuse", true), refuse_body))
+        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Refuse", "fault"), refuse_body))
     }
     if can_lie {
         let first = forward(mut b, s, sig, false)
         let failures = fail_chain(mut b, s, sig, faults)?
         let lie_body = discard_then(mut b, sig.return_type, first, failures)
-        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Lie", true), lie_body))
+        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Lie", "fault"), lie_body))
     }
     if can_repeat {
         let first = forward(mut b, s, sig, true)
         let second = forward(mut b, s, sig, false)
         let repeat_body = discard_then(mut b, sig.return_type, first, second)
-        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Repeat", false), repeat_body))
+        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Repeat", ""), repeat_body))
     }
     let pass = forward(mut b, s, sig, false)
     arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), pass))
     std.meta.match_expr(mut b, ask, arms)
 }
 
-priv fn order_pat(mut b: std.meta.Builder, u: Uses, variant: str, binds_fault: bool) -> std.meta.Pat {
+priv fn order_pat(mut b: std.meta.Builder, u: Uses, variant: str, number: str) -> std.meta.Pat {
     let fields: Vec<std.meta.PatField> = []
-    if binds_fault {
-        fields.push(std.meta.PatField { name: "fault", pat: std.meta.bind_pat(mut b, "crip_fault") })
+    if !number.is_empty() {
+        fields.push(std.meta.PatField { name: number.clone(), pat: std.meta.bind_pat(mut b, "crip_fault") })
     }
     std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.order, variant: variant.clone(), fields })
 }
