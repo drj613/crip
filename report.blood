@@ -1,0 +1,83 @@
+/// Turning reports into text, and attacks into the short form `Options.only` replays.
+namespace crip
+
+/// Whether every attack ran and none broke a rule.
+pub fn Report.survived(r: Report) -> bool { r.findings.is_empty() && r.problem is .None }
+
+/// Fails the test, printing the report, unless every attack ran and none broke a rule.
+pub fn Report.assert_survived(r: Report) needs { std.test.Asserts } {
+    if r.survived() { assert true } else { std.test.fail_msg(r.render()) }
+}
+
+/// The report as text: what broke, which attack did it, every call that run made, and how to
+/// replay it.
+pub fn Report.render(r: Report) -> str {
+    let out = "crip: ${r.name}: ${count(r.calls, "call")}, ${count(r.attacks, "attack")}, ${r.findings.len()} broke it\n"
+    if r.problem is .Some(p) { out.push("  ${problem_text(p)}\n") }
+    for f in r.findings {
+        out.push("  BROKEN: ${f.rule}\n")
+        for i in 0..f.calls.len() {
+            out.push("    call ${i + 1}  ${f.calls[i].op}")
+            if f.calls[i].hit is .Some(hit) { out.push("  <- ${strike_text(hit)}") }
+            out.push("\n")
+        }
+        out.push("    replay with only: \"${plan_text(f.plan)}\"\n")
+    }
+    out
+}
+
+priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+priv fn strike_text(s: Strike) -> str {
+    match s.attack {
+        .Refuse => "refused: never ran, reported ${s.fault}",
+        .Lie => "lied: it worked, but reported ${s.fault}",
+        .Repeat => "repeated: ran twice",
+    }
+}
+
+priv fn problem_text(p: Problem) -> str {
+    match p {
+        .BrokenAlready { rule } => "BROKEN WITHOUT ANY ATTACK: $rule",
+        .NoCalls => "NOTHING ATTACKED: no call went through a rival. Is `YourService.Rival` in the scene's `provide`?",
+        .BadReplay { text } => "BAD REPLAY: \"$text\" isn't an attack like \"1:lie:Timeout\"",
+        .Drifted { plan } => "DRIFTED: \"${plan_text(plan)}\" didn't land. The scene must make the same calls every run, so give it fresh state and no threads or real clock",
+        .OutOfRuns { left } => "STOPPED EARLY: ${count(left, "attack")} left to try. Raise `max_runs` or lower `depth`",
+    }
+}
+
+/// The short form of `plan`, such as `1:lie:Timeout+2:repeat`.
+pub fn plan_text(plan: Vec<Strike>) -> str {
+    std.text.join([one_text(s) for s in plan], "+")
+}
+
+priv fn one_text(s: Strike) -> str {
+    match s.attack {
+        .Refuse => "${s.at}:refuse:${s.fault}",
+        .Lie => "${s.at}:lie:${s.fault}",
+        .Repeat => "${s.at}:repeat",
+    }
+}
+
+/// Reads [[plan_text]]'s short form back, or `.None` when `text` isn't one.
+pub fn parse_plan(text: str) -> Option<Vec<Strike>> {
+    let plan: Vec<Strike> = []
+    let last = 0
+    for part in text.split("+") {
+        let bits = part.split(":")
+        if bits.len() < 2 { return .None }
+        let .Some(at) = (try std.num.parse_u64(bits[0])).ok() else { return .None }
+        if at <= last { return .None }
+        last = at
+        let attack: Attack = match bits[1] {
+            "refuse" => .Refuse,
+            "lie" => .Lie,
+            "repeat" => .Repeat,
+            _ => return .None,
+        }
+        let want = if attack is .Repeat { 2 } else { 3 }
+        if bits.len() != want || (want == 3 && bits[2].is_empty()) { return .None }
+        plan.push(Strike { at, attack, fault: if want == 3 { bits[2].clone() } else { "" } })
+    }
+    .Some(plan)
+}

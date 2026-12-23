@@ -1,0 +1,129 @@
+# crip
+
+Turns the services your Blood code depends on against it, one call at a time, and tells you which
+attack broke it.
+
+```text
+crip: naive checkout: 1 call, 4 attacks, 2 broke it
+  BROKEN: customer charged 2 times
+    call 1  Payments.charge  <- lied: it worked, but reported Timeout
+    call 2  Payments.charge
+    replay with only: "1:lie:Timeout"
+  BROKEN: customer charged 2 times
+    call 1  Payments.charge  <- repeated: ran twice
+    replay with only: "1:repeat"
+```
+
+> Early and experimental. Built and tested with Blood 0.0.21 on Linux x86-64 only.
+
+## Install
+
+Push this folder to a Git repository, tag it, then in your project:
+
+```sh
+blood pkg add github:YOU/crip@v0.1.0
+```
+
+It needs no capabilities. To try the example here, run `blood test`.
+
+## Use it
+
+Put `@derive(crip.Rival)` on a service. It writes a layer, `Payments.Rival`, from the operations and
+errors the service already declares:
+
+```blood
+namespace app
+
+@derive(Copy, Eq, Show) pub struct Declined {}
+@derive(Copy, Eq, Show) pub struct Timeout {}
+
+@derive(crip.Rival)
+pub service Payments {
+    fn charge(order: str, cents: u64) fails { Declined, Timeout }
+    fn taken(order: str) -> u64
+}
+```
+
+Then write a scene. It sets up a fresh world, does the work, and answers `.None` if every rule held
+or `.Some("what broke")`. `crip.assault` runs it once untouched, then once per attack:
+
+```blood
+test "checkout never charges twice" {
+    provide { crip.Plot.Live } {
+        crip.assault("checkout", .{ honest: ["Declined"] }) {
+            provide { Payments.Fake, Payments.Rival } {
+                let _: Option<()> = try checkout("order-1")
+                crip.Plot.truce()
+                if Payments.taken("order-1") > 1 { .Some("charged twice") } else { .None }
+            }
+        }.assert_survived()
+    }
+}
+```
+
+- Provide the rival **after** the layer it corrupts.
+- Provide your fakes **inside** the scene, so each run starts clean.
+- Call `crip.Plot.truce()` before checking your rules, or the checks get attacked too.
+
+`examples/checkout` is the whole thing, with a buggy checkout and a fixed one.
+
+## The attacks
+
+| Attack | What happens | What it catches |
+|---|---|---|
+| `refuse` | The call never runs and reports an error. Tried once per declared error. | Missing or wrong error handling |
+| `lie` | The call runs, then reports an error anyway, like a lost reply. | Retries that do the work twice |
+| `repeat` | The call runs twice and answers once, like a duplicate delivery. | Operations that aren't safe to repeat |
+
+Error fields are filled from the call's own arguments when the name and type match, else with zeros,
+empty strings and lists, or an enum's first variant.
+
+## Options
+
+| Option | Default | Effect |
+|---|---|---|
+| `depth` | `1` | Calls attacked per run. `2` also attacks your recovery, such as the retry. |
+| `honest` | `[]` | Errors never used to lie. A `Declined` payment really wasn't taken; a `Timeout` may have been. |
+| `only` | `""` | Replays one attack from a report. |
+| `max_runs` | `10_000` | Stops there, and fails, if attacks are left. |
+| `max_calls` | `1_000` | Traps when one run makes more calls, as an endless retry does. |
+
+`assert_survived` also fails when nothing was attacked, when a rule was broken before any attack,
+when attacks were left untried, and when a scene made different calls from one run to the next.
+
+## If your code crashes
+
+A crash ends the test before there's a report. Make this the scene's first line, and the last one
+printed is the attack that did it:
+
+```blood
+dbg(crip.Plot.plan())
+```
+
+## Services you don't own
+
+You can't derive on `std.sys.Env` or another package's service, but you can write its rival by hand:
+
+```blood
+priv layer Env.Rival: std.sys.Env needs { std.sys.Env, crip.Plot } {
+    fn var(name: str) -> Option<str> {
+        match crip.Plot.order("Env.var", [], false, true) {
+            .Repeat => { let _ = std.sys.Env.var(name); std.sys.Env.var(name) },
+            _ => std.sys.Env.var(name),
+        }
+    }
+    ..
+}
+```
+
+For disks and networks, start with Blood's own `SimFs` and `SimNet`. They model crashes, torn writes
+and dropped packets, which crip doesn't.
+
+## Limits
+
+- It finds broken rules, not all bugs. A rule you don't write can't break.
+- Scenes must make the same calls every run: no threads, real clock or outside state.
+- Tests run on the native engine (the default), not `--engine vm`, so `--fuzz` doesn't work with it.
+- `repeat` skips operations with a `mut` parameter. `lie` and `repeat` skip ones that return a linear
+  value, and `repeat` skips ones that take one.
+- The derive refuses, by name, errors holding refined types, arrays or other things it can't build.

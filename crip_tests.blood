@@ -1,0 +1,255 @@
+namespace crip
+
+// ---- A service with every shape the derive handles ----
+
+@derive(Copy, Eq, Show) pub enum Code { Zero, One }
+@derive(Eq, Show) pub struct Missing { path: str, tries: u32, code: Code, detail: Option<str> }
+@derive(Eq, Show) pub enum Trouble { Busy, Denied { path: str, by: str }, Odd(u64), Many { paths: Vec<str> } }
+
+pub linear struct Ticket { id: u64 }
+
+@derive(Rival)
+pub shareable service Store {
+    fn load(path: str) -> str fails { Missing, Trouble }
+    fn save(path: str, move body: Vec<u8>) -> Option<Vec<u8>> fails { Trouble }
+    fn read_into(path: str, mut out: Vec<u8>) -> u64 fails { Trouble }
+    fn open(path: str) -> Ticket fails { Trouble }
+    fn close(move t: Ticket)
+    fn ping()
+}
+
+priv shareable service Tally {
+    fn add(what: str)
+    fn seen() -> Vec<str>
+}
+priv layer Tally.Live: Tally {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    fn add(what: str) { log.with_mutex { l => l.push(what.clone()) } }
+    fn seen() -> Vec<str> { log.with_mutex { l => l.clone() } }
+}
+
+priv layer Store.Fake: Store needs { Tally } {
+    fn load(path: str) -> str { Tally.add("load"); "body of $path" }
+    fn save(_path: str, move body: Vec<u8>) -> Option<Vec<u8>> { Tally.add("save ${body.len()}"); .Some(body) }
+    fn read_into(_path: str, mut out: Vec<u8>) -> u64 { Tally.add("read_into"); out.push(1); 1 }
+    fn open(_path: str) -> Ticket { Tally.add("open"); Ticket { id: 7 } }
+    fn close(move t: Ticket) { let Ticket { id } = move t; Tally.add("close $id") }
+    fn ping() { Tally.add("ping") }
+}
+
+/// Runs one planned attack on `load("/a")` and says what the caller saw and what really ran.
+priv fn load_under(plan: Vec<Strike>) -> (str, Vec<str>) needs { Plot } {
+    Plot.begin(plan, 100)
+    provide { Tally.Live, Store.Fake, Store.Rival } {
+        let saw = try { Store.load("/a")? } catch {
+            Missing { path, tries, code, detail } => "missing $path $tries $code ${detail.is_none()}",
+            Trouble.Busy => "busy",
+            Trouble.Denied { path, by } => "denied $path by '$by'",
+            Trouble.Odd(n) => "odd $n",
+            Trouble.Many { paths } => "many ${paths.len()}",
+        }
+        (saw, Tally.seen())
+    }
+}
+
+test "a rival passes calls through untouched when there is no plan" {
+    provide { Plot.Live } {
+        assert load_under([]) == ("body of /a", ["load"])
+        let calls = Plot.calls()
+        assert calls.len() == 1 && calls[0].op == "Store.load" && calls[0].hit is .None
+        assert calls[0].faults == ["Missing", "Trouble.Busy", "Trouble.Denied", "Trouble.Odd", "Trouble.Many"]
+    }
+}
+
+test "refusing never runs the call and fills the error in from its arguments" {
+    provide { Plot.Live } {
+        assert load_under([Strike { at: 1, attack: .Refuse, fault: "Missing" }]) == ("missing /a 0 Code.Zero true", [])
+        assert load_under([Strike { at: 1, attack: .Refuse, fault: "Trouble.Busy" }]) == ("busy", [])
+        assert load_under([Strike { at: 1, attack: .Refuse, fault: "Trouble.Denied" }]) == ("denied /a by ''", [])
+        assert load_under([Strike { at: 1, attack: .Refuse, fault: "Trouble.Odd" }]) == ("odd 0", [])
+        assert load_under([Strike { at: 1, attack: .Refuse, fault: "Trouble.Many" }]) == ("many 0", [])
+    }
+}
+
+test "lying runs the call, then reports the error" {
+    provide { Plot.Live } {
+        assert load_under([Strike { at: 1, attack: .Lie, fault: "Trouble.Busy" }]) == ("busy", ["load"])
+    }
+}
+
+test "repeating runs the call twice and answers once" {
+    provide { Plot.Live } {
+        assert load_under([Strike { at: 1, attack: .Repeat }]) == ("body of /a", ["load", "load"])
+    }
+}
+
+test "a repeat resends an argument the call takes ownership of" {
+    provide { Plot.Live } {
+        Plot.begin([Strike { at: 1, attack: .Repeat }], 100)
+        provide { Tally.Live, Store.Fake, Store.Rival } {
+            let body: Vec<u8> = [1, 2, 3]
+            assert Store.save("/a", move body)? == .Some([1u8, 2, 3])
+            assert Tally.seen() == ["save 3", "save 3"]
+        }
+    }
+}
+
+test "operations that can't be repeated or lied about say so" {
+    provide { Plot.Live } {
+        Plot.begin([], 100)
+        provide { Tally.Live, Store.Fake, Store.Rival } {
+            let out: Vec<u8> = []
+            let _ = Store.read_into("/a", mut out)?
+            Store.close(move Store.open("/a")?)
+            Store.ping()
+        }
+        let can = [(c.op.clone(), c.can_lie, c.can_repeat) for c in Plot.calls()]
+        assert can == [
+            ("Store.read_into", true, false),
+            ("Store.open", false, false),
+            ("Store.close", false, false),
+            ("Store.ping", false, true),
+        ]
+    }
+}
+
+test "a truce stops both the attacks and the recording" {
+    provide { Plot.Live } {
+        Plot.begin([Strike { at: 1, attack: .Refuse, fault: "Trouble.Busy" }], 100)
+        Plot.truce()
+        provide { Tally.Live, Store.Fake, Store.Rival } { assert Store.load("/a")? == "body of /a" }
+        assert Plot.calls().is_empty()
+    }
+}
+
+// ---- A rival written by hand, for a service you don't own ----
+
+priv layer Env.Rival: std.sys.Env needs { std.sys.Env, Plot } {
+    fn var(name: str) -> Option<str> {
+        match Plot.order("Env.var", [], false, true) {
+            .Repeat => { let _ = std.sys.Env.var(name); std.sys.Env.var(name) },
+            _ => std.sys.Env.var(name),
+        }
+    }
+    ..
+}
+
+test "a hand-written rival can wrap a std service" {
+    provide { Plot.Live } {
+        Plot.begin([], 100)
+        provide { std.sys.Env.Empty, Env.Rival } { assert std.sys.Env.var("HOME") is .None }
+        assert Plot.calls().len() == 1
+    }
+}
+
+// ---- The search ----
+
+test "one call with five errors gets eleven attacks: five refusals, five lies, one repeat" {
+    provide { Plot.Live } {
+        let r = assault("load", .{}) {
+            provide { Tally.Live, Store.Fake, Store.Rival } {
+                let _: Option<str> = try Store.load("/a")
+                .None
+            }
+        }
+        assert r.survived()
+        assert (r.calls, r.attacks) == (1, 11)
+    }
+}
+
+test "depth 2 attacks pairs of calls, including ones only a recovery makes" {
+    provide { Plot.Live } {
+        let r = assault("ping twice", .{ depth: 2 }) {
+            provide { Tally.Live, Store.Fake, Store.Rival } {
+                Store.ping()
+                Store.ping()
+                if Tally.seen().len() > 3 { .Some("four pings") } else { .None }
+            }
+        }
+        // Alone: 1, 2. Together: 1+2.
+        assert (r.calls, r.attacks, r.findings.len()) == (2, 3, 1)
+        assert plan_text(r.findings[0].plan) == "1:repeat+2:repeat"
+    }
+}
+
+test "honest errors are refused but never used to lie" {
+    provide { Plot.Live } {
+        let r = assault("load", .{ honest: ["Missing", "Trouble.Busy"] }) {
+            provide { Tally.Live, Store.Fake, Store.Rival } { let _: Option<str> = try Store.load("/a"); .None }
+        }
+        assert r.attacks == 9
+    }
+}
+
+test "only replays a single attack" {
+    provide { Plot.Live } {
+        let r = assault("load", .{ only: "1:lie:Trouble.Busy" }) {
+            provide { Tally.Live, Store.Fake, Store.Rival } {
+                let got: Option<str> = try Store.load("/a")
+                if got is .None && Tally.seen().len() == 1 { .Some("lied to") } else { .None }
+            }
+        }
+        assert r.attacks == 1 && r.findings.len() == 1 && r.findings[0].rule == "lied to"
+    }
+}
+
+// ---- Setups that would otherwise pass for the wrong reason ----
+
+test "the plan under way can be read from inside the scene" {
+    provide { Plot.Live } {
+        assert load_under([]).0 == "body of /a" && Plot.plan() == "no attack"
+        let _ = load_under([Strike { at: 1, attack: .Lie, fault: "Trouble.Busy" }])
+        assert Plot.plan() == "1:lie:Trouble.Busy"
+    }
+}
+
+test "forgetting the rival is a failure, not a pass" {
+    provide { Plot.Live } {
+        let r = assault("no rival", .{}) {
+            provide { Tally.Live, Store.Fake } { Store.ping(); .None }
+        }
+        assert !r.survived() && r.problem is .Some(.NoCalls)
+    }
+}
+
+test "a rule broken before any attack is reported as that" {
+    provide { Plot.Live } {
+        let r = assault("broken", .{}) { provide { Tally.Live, Store.Fake, Store.Rival } { Store.ping(); .Some("bad") } }
+        assert r.problem is .Some(.BrokenAlready { .. }) && r.attacks == 0
+    }
+}
+
+test "running out of runs is a failure and says how much was left" {
+    provide { Plot.Live } {
+        let r = assault("load", .{ max_runs: 3 }) {
+            provide { Tally.Live, Store.Fake, Store.Rival } { let _: Option<str> = try Store.load("/a"); .None }
+        }
+        assert !r.survived() && r.problem is .Some(.OutOfRuns { left: 9 })
+    }
+}
+
+test "a scene that changes between runs is reported as drifting" {
+    provide { Plot.Live, Tally.Live } {
+        let r = assault("drift", .{}) {
+            provide { Store.Fake, Store.Rival } {
+                if Tally.seen().is_empty() { Store.ping() }
+                .None
+            }
+        }
+        assert r.problem is .Some(.Drifted { .. })
+    }
+}
+
+test "plans round-trip through text, and nonsense is refused" {
+    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat"] {
+        let .Some(plan) = parse_plan(text) else { assert false; return }
+        assert plan_text(plan) == text
+    }
+    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X"] {
+        assert parse_plan(text) is .None
+    }
+    provide { Plot.Live } {
+        let r = assault("typo", .{ only: "1:lei:Timeout" }) { .None }
+        assert r.problem is .Some(.BadReplay { .. }) && r.attacks == 0
+    }
+}

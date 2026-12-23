@@ -1,0 +1,112 @@
+/// The plot: which call gets attacked, how, and what every call in the run turned out to be.
+/// Generated `{Service}.Rival` layers ask it what to do before each call; `crip.assault` writes the
+/// orders and reads back the trace.
+namespace crip
+
+/// How one call is attacked.
+@derive(Copy, Eq, Show)
+pub enum Attack {
+    /// The call never happens; the caller gets a declared error.
+    Refuse,
+    /// The call happens; the caller gets a declared error anyway, as when a reply is lost.
+    Lie,
+    /// The call happens twice; the caller gets the second answer, as with a duplicate delivery.
+    Repeat,
+}
+
+/// Attack call number `at`, counting from 1. `fault` names the error to raise as `Call.faults`
+/// spells it (`Timeout`, `Error.Busy`), and is empty for `Repeat`.
+@derive(Eq)
+pub struct Strike {
+    pub at: u64,
+    pub attack: Attack,
+    pub fault: str = "",
+}
+
+/// One call a rival saw: the operation, the errors it could be made to raise, and the attack that
+/// hit it.
+@derive(Eq)
+pub struct Call {
+    pub op: str,
+    pub faults: Vec<str>,
+    pub can_lie: bool,
+    pub can_repeat: bool,
+    pub hit: Option<Strike>,
+}
+
+/// What a rival layer must do with the call it is about to make. `fault` indexes the errors it
+/// listed when it asked.
+@derive(Copy, Eq)
+pub enum Order { Pass, Refuse { fault: u64 }, Lie { fault: u64 }, Repeat }
+
+priv struct PlotState {
+    priv plan: Vec<Strike>,
+    priv calls: Vec<Call>,
+    priv max_calls: u64,
+    priv truce: bool,
+}
+
+/// Decides each call's fate and records it. Provide `crip.Plot.Live` around every assault.
+pub shareable service Plot {
+    /// Starts a run that will follow `plan`, forgetting the last one.
+    fn begin(plan: Vec<Strike>, max_calls: u64)
+    /// Records a call and says what to do with it.
+    fn order(op: str, faults: Vec<str>, can_lie: bool, can_repeat: bool) -> Order
+    /// Stops recording and attacking for the rest of the run.
+    fn truce()
+    /// Every call since `begin`, in order.
+    fn calls() -> Vec<Call>
+    /// The attack under way, as `Options.only` takes it, or `no attack`. A crash ends the whole
+    /// test, so `dbg(crip.Plot.plan())` as a scene's first line shows which attack caused it.
+    fn plan() -> str
+}
+
+pub layer Plot.Live: Plot {
+    let state: std.sync.Shared<std.sync.Mutex<PlotState>> =
+        std.sync.Shared.new_mutex(PlotState { plan: [], calls: [], max_calls: 0, truce: true })
+
+    fn begin(plan: Vec<Strike>, max_calls: u64) {
+        state.with_mutex { s =>
+            s.plan = plan.clone()
+            s.calls = []
+            s.max_calls = max_calls
+            s.truce = false
+        }
+    }
+    fn order(op: str, faults: Vec<str>, can_lie: bool, can_repeat: bool) -> Order {
+        state.with_mutex { s =>
+            if s.truce { return .Pass }
+            let at = s.calls.len() + 1
+            // A run this long is stuck, usually in a retry loop with no limit.
+            assert at <= s.max_calls
+            let order: Order = .Pass
+            let hit: Option<Strike> = .None
+            for p in s.plan {
+                if p.at == at && order_for(p, faults, can_lie, can_repeat) is .Some(o) {
+                    order = o
+                    hit = .Some(p.clone())
+                }
+            }
+            s.calls.push(Call { op: op.clone(), faults: faults.clone(), can_lie, can_repeat, hit })
+            order
+        }
+    }
+    fn truce() { state.with_mutex { s => s.truce = true } }
+    fn calls() -> Vec<Call> { state.with_mutex { s => s.calls.clone() } }
+    fn plan() -> str {
+        state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }
+    }
+}
+
+/// The order that carries out `p` on a call with these abilities, or `.None` when it can't be.
+priv fn order_for(p: Strike, faults: Vec<str>, can_lie: bool, can_repeat: bool) -> Option<Order> {
+    if p.attack is .Repeat { return if can_repeat { .Some(.Repeat) } else { .None } }
+    let fault = for i in 0..faults.len() {
+        if faults[i] == p.fault { break i }
+    } else { return .None }
+    match p.attack {
+        .Refuse => .Some(.Refuse { fault }),
+        .Lie => if can_lie { .Some(.Lie { fault }) } else { .None },
+        .Repeat => .None,
+    }
+}

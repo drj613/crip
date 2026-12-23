@@ -1,0 +1,167 @@
+/// `crip.assault`: runs a scene once untouched, then once for every way its calls can be attacked,
+/// and reports each attack that broke a rule.
+namespace crip
+
+pub struct Options {
+    /// How many calls one run may attack. `2` also attacks what your code does to recover from the
+    /// first attack, such as its retry, and takes many more runs.
+    pub depth: u64 = 1,
+    /// Errors that always tell the truth, so are never used to lie. A payment that answers
+    /// `Declined` really wasn't taken; one that answers `Timeout` may have been.
+    pub honest: Vec<str> = [],
+    /// Runs one attack from an earlier report, such as `"1:lie:Timeout"`, instead of all of them.
+    pub only: str = "",
+    /// Stops after this many runs. Stopping early fails `assert_survived`.
+    pub max_runs: u64 = 10_000,
+    /// Traps when one run makes more calls than this, as a retry loop with no limit does.
+    pub max_calls: u64 = 1_000,
+}
+
+/// One attack that broke a rule.
+pub struct Finding {
+    /// What the scene said was wrong.
+    pub rule: str,
+    pub plan: Vec<Strike>,
+    /// Every call the run made, attacked or not.
+    pub calls: Vec<Call>,
+}
+
+/// Why a report can't be trusted, whatever it found.
+pub enum Problem {
+    /// The rule was already broken with no attack at all.
+    BrokenAlready { rule: str },
+    /// No call went through a rival, so there was nothing to attack.
+    NoCalls,
+    /// `Options.only` isn't an attack.
+    BadReplay { text: str },
+    /// Following the same plan, the run made different calls, so it depends on something else:
+    /// threads, a real clock, or state left by the last run.
+    Drifted { plan: Vec<Strike> },
+    /// `Options.max_runs` was reached with this many attacks still to try.
+    OutOfRuns { left: u64 },
+}
+
+pub struct Report {
+    pub name: str,
+    /// Calls the untouched run made.
+    pub calls: u64,
+    /// Attacks carried out.
+    pub attacks: u64,
+    pub findings: Vec<Finding>,
+    pub problem: Option<Problem>,
+}
+
+/// Attacks every call `scene` makes, one run at a time. The scene sets up a fresh world, does the
+/// work, and answers `.None` when every rule held or `.Some("what broke")`:
+///
+/// ```text
+/// crip.assault("checkout", .{}) {
+///     provide { Payments.Fake, Payments.Rival } {
+///         let _ = try checkout("order-1")
+///         crip.Plot.truce()
+///         if Payments.taken("order-1") > 1 { .Some("charged twice") } else { .None }
+///     }
+/// }
+/// ```
+@inline
+pub fn assault(name: str, options: Options, scene: () -> Option<str>) -> Report needs { Plot } {
+    let siege = Siege.new(name, options)
+    while siege.next() is .Some(plan) {
+        Plot.begin(plan, options.max_calls)
+        let broke = scene()
+        siege.learn(options, plan, broke, Plot.calls())
+    }
+    siege.finish()
+}
+
+/// The search behind [[assault]], kept apart from the calls so it can be tested alone. Shorter
+/// plans run first, and a plan that breaks a rule is never made longer, so each finding is as small
+/// as it can be.
+pub struct Siege {
+    priv report: Report,
+    priv queue: std.VecDeque<Vec<Strike>>,
+    priv replaying: bool,
+    priv runs: u64,
+    priv max_runs: u64,
+}
+
+pub fn Siege.new(name: str, options: Options) -> Siege {
+    let s = Siege {
+        report: Report { name: name.clone(), calls: 0, attacks: 0, findings: [], problem: .None },
+        queue: std.VecDeque.new(),
+        replaying: !options.only.is_empty(),
+        runs: 0,
+        max_runs: options.max_runs,
+    }
+    if s.replaying {
+        match parse_plan(options.only) {
+            .Some(plan) => s.queue.push_back(plan),
+            .None => s.report.problem = .Some(.BadReplay { text: options.only.clone() }),
+        }
+    } else {
+        s.queue.push_back([])
+    }
+    s
+}
+
+/// The next plan to run, or `.None` when the siege is over.
+pub fn Siege.next(mut s: Siege) -> Option<Vec<Strike>> {
+    if s.report.problem is .Some(_) || s.queue.is_empty() { return .None }
+    if s.runs == s.max_runs {
+        s.report.problem = .Some(.OutOfRuns { left: s.queue.len() })
+        return .None
+    }
+    s.runs += 1
+    s.queue.pop_front()
+}
+
+/// Takes in how `plan` went: the rule it broke, if any, and the calls it made.
+pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Option<str>, calls: Vec<Call>) {
+    let landed: u64 = 0
+    for c in calls { if c.hit is .Some(_) { landed += 1 } }
+    if landed != plan.len() {
+        s.report.problem = .Some(.Drifted { plan: plan.clone() })
+        return
+    }
+    if plan.is_empty() {
+        s.report.calls = calls.len()
+        if broke is .Some(rule) {
+            s.report.problem = .Some(.BrokenAlready { rule: rule.clone() })
+            return
+        }
+        if calls.is_empty() {
+            s.report.problem = .Some(.NoCalls)
+            return
+        }
+    } else {
+        s.report.attacks += 1
+    }
+    if broke is .Some(rule) {
+        s.report.findings.push(Finding { rule: rule.clone(), plan: plan.clone(), calls: calls.clone() })
+        return
+    }
+    if s.replaying || plan.len() >= options.depth { return }
+    let from = if plan.is_empty() { 0 } else { plan[plan.len() - 1].at }
+    for i in from..calls.len() {
+        for next in attacks_on(calls[i], i + 1, options.honest) {
+            let longer = plan.clone()
+            longer.push(next.clone())
+            s.queue.push_back(longer)
+        }
+    }
+}
+
+pub fn Siege.finish(move s: Siege) -> Report { s.report.clone() }
+
+/// Every way to attack `c`, the call numbered `at`.
+priv fn attacks_on(c: Call, at: u64, honest: Vec<str>) -> Vec<Strike> {
+    let out: Vec<Strike> = []
+    for f in c.faults { out.push(Strike { at, attack: .Refuse, fault: f.clone() }) }
+    if c.can_lie {
+        for f in c.faults {
+            if !honest.contains(f) { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
+        }
+    }
+    if c.can_repeat { out.push(Strike { at, attack: .Repeat }) }
+    out
+}

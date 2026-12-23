@@ -1,0 +1,43 @@
+namespace checkout
+
+/// What must hold however the payment service behaves.
+priv fn broken_rule(paid: bool) -> Option<str> needs { Payments } {
+    let taken = Payments.taken("order-1")
+    if taken > 1 { return .Some("customer charged $taken times") }
+    if paid && taken == 0 { return .Some("order shipped without a charge") }
+    .None
+}
+
+test "an ordinary test sees nothing wrong with the naive retry" {
+    provide { Payments.Fake } {
+        pay_naive("order-1", 4_999)?
+        assert Payments.taken("order-1") == 1
+    }
+}
+
+test "crip catches the naive retry charging twice" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("naive checkout", .{ honest: ["Declined"] }) {
+            provide { Payments.Fake, Payments.Rival } {
+                let paid = try { pay_naive("order-1", 4_999)?; true } catch { Declined {} | Timeout {} => false }
+                crip.Plot.truce()
+                broken_rule(paid)
+            }
+        }
+        // A lost reply and a duplicate delivery each charge twice.
+        assert [crip.plan_text(f.plan) for f in report.findings] == ["1:lie:Timeout", "1:repeat"]
+        assert report.findings[0].rule == "customer charged 2 times"
+    }
+}
+
+test "the keyed retry survives, even when its retry is attacked too" {
+    provide { crip.Plot.Live } {
+        crip.assault("keyed checkout", .{ honest: ["Declined"], depth: 2 }) {
+            provide { Payments.Fake, Payments.Rival } {
+                let paid = try { pay_keyed("order-1", 4_999)?; true } catch { Declined {} | Timeout {} => false }
+                crip.Plot.truce()
+                broken_rule(paid)
+            }
+        }.assert_survived()
+    }
+}

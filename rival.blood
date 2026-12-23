@@ -1,0 +1,299 @@
+/// `@derive(crip.Rival)`: writes `layer {Service}.Rival`, a wrapper that turns a service against
+/// its caller. Every operation asks `crip.Plot` for orders, then passes the call through, refuses
+/// it, lies about it, or repeats it.
+namespace crip
+
+/// Derive this on a `service` to get `layer {Service}.Rival`. Provide it after the real or fake
+/// layer it should corrupt: `provide { Payments.Fake, Payments.Rival } { ... }`.
+@deriver(
+    derive_rival,
+    outputs: ["layer {T}.Rival"],
+    uses: [Plot, Order, crip.internal.order],
+)
+pub trait Rival {}
+
+/// Deepest nesting of structs and enums an error's fields may reach before the derive refuses it.
+priv const MAX_FAULT_DEPTH: u64 = 8
+
+/// One error an operation can be made to raise: its label (`Timeout` or `Error.Busy`) and where
+/// it comes from.
+priv struct Fault {
+    priv label: str,
+    priv ty: std.meta.Def,
+    /// The variant to raise, when the error is an enum.
+    priv variant: Option<str>,
+    priv fields: Vec<std.meta.Field>,
+}
+
+@derive(Copy)
+priv struct Uses {
+    priv plot: std.meta.Def,
+    priv order: std.meta.Def,
+    priv ask: std.meta.Def,
+}
+
+/// Something that goes wrong while planning is reported at the service, naming the operation.
+priv fn refuse(op: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: op.clone(), reason: reason.clone() }
+}
+
+@budget(max_steps: 12000000)
+priv fn derive_rival(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        rival_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn rival_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, mounts, .. } = info.shape else {
+        fail refuse("", "`crip.Rival` derives on a `service`")
+    }
+    if mounts.len() > 0 { fail refuse(mounts[0].name, "`crip.Rival` can't attack a mounted service; derive it on that service instead") }
+    if ops.is_empty() { fail refuse("", "this service has no operations to attack") }
+    let u = Uses {
+        plot: std.meta.declared_use(s, "crip.Plot")?,
+        order: std.meta.declared_use(s, "crip.Order")?,
+        ask: std.meta.declared_use(s, "crip.internal.order")?,
+    }
+    let b = std.meta.builder(s)
+    let bodies: Vec<std.meta.ImplFn> = []
+    for op in ops {
+        let body = op_body(mut b, s, u, info.name, op.sig)?
+        bodies.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body })
+    }
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let plot_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.plot, args: [] })
+    let layer = std.meta.Item.Layer {
+        name: "${info.name}.Rival",
+        params: [],
+        needs: [target_ty, plot_ty],
+        ops: bodies,
+    }
+    std.meta.items(b, [layer])
+}
+
+/// The body of one operation:
+///
+/// ```text
+/// match crip.internal.order("Pay.charge", "Declined,Timeout", can_lie, can_repeat) {
+///     .Pass             => Pay.charge(id, cents)?,
+///     .Refuse { fault } => if fault == 0 { fail Declined { .. } } else { fail Timeout { .. } },
+///     .Lie { fault }    => { let _ = Pay.charge(id, cents)?; <the same failures> },
+///     .Repeat           => { let _ = Pay.charge(id, cents)?; Pay.charge(id, cents)? },
+/// }
+/// ```
+///
+/// Arms the operation can't support are written as a plain pass and never ordered.
+priv fn op_body(mut b: std.meta.Builder, s: std.meta.Schema, u: Uses, service: str, sig: std.meta.FnSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let faults: Vec<Fault> = []
+    for e in sig.fails { push_faults(mut faults, s, sig.name, e)? }
+
+    // Whatever the first call answers is dropped, and whatever it was given is given again.
+    let droppable = !is_linear(s, sig.return_type, 0)
+    let resendable = for p in sig.params {
+        if p.convention is .Inout { break false }
+        if p.convention is .Move && is_linear(s, p.ty, 0) { break false }
+    } else { true }
+    let can_lie = faults.len() > 0 && droppable
+    let can_repeat = droppable && resendable
+
+    let labels: Vec<str> = [f.label.clone() for f in faults]
+    let ask_args: Vec<std.meta.CallArg> = [
+        std.meta.read_arg(std.meta.str_lit(mut b, "${service}.${sig.name}")),
+        std.meta.read_arg(std.meta.str_lit(mut b, std.text.join(labels, ","))),
+        std.meta.read_arg(std.meta.bool_lit(mut b, can_lie)),
+        std.meta.read_arg(std.meta.bool_lit(mut b, can_repeat)),
+    ]
+    let ask = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: u.ask, type_args: [], has_member: false, member: "", args: ask_args })
+
+    let arms: Vec<std.meta.MatchArm> = []
+    if faults.len() > 0 {
+        let refuse_body = fail_chain(mut b, s, sig, faults)?
+        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Refuse", true), refuse_body))
+    }
+    if can_lie {
+        let first = forward(mut b, s, sig, false)
+        let failures = fail_chain(mut b, s, sig, faults)?
+        let lie_body = discard_then(mut b, sig.return_type, first, failures)
+        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Lie", true), lie_body))
+    }
+    if can_repeat {
+        let first = forward(mut b, s, sig, true)
+        let second = forward(mut b, s, sig, false)
+        let repeat_body = discard_then(mut b, sig.return_type, first, second)
+        arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Repeat", false), repeat_body))
+    }
+    let pass = forward(mut b, s, sig, false)
+    arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), pass))
+    std.meta.match_expr(mut b, ask, arms)
+}
+
+priv fn order_pat(mut b: std.meta.Builder, u: Uses, variant: str, binds_fault: bool) -> std.meta.Pat {
+    let fields: Vec<std.meta.PatField> = []
+    if binds_fault {
+        fields.push(std.meta.PatField { name: "fault", pat: std.meta.bind_pat(mut b, "crip_fault") })
+    }
+    std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.order, variant: variant.clone(), fields })
+}
+
+/// `let _ = first; then`
+priv fn discard_then(mut b: std.meta.Builder, ty: std.meta.Ty, first: std.meta.Expr, then: std.meta.Expr) -> std.meta.Expr {
+    std.meta.let_expr(mut b, "_", ty, first, then)
+}
+
+/// `Service.op(args)?`. With `keep`, moved arguments are cloned so they can be sent again.
+priv fn forward(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, keep: bool) -> std.meta.Expr {
+    let args: Vec<std.meta.CallArg> = []
+    for p in sig.params {
+        let value = std.meta.local(mut b, p.name)
+        if keep && p.convention is .Move { value = std.meta.copy_expr(mut b, value) }
+        args.push(std.meta.CallArg { convention: p.convention, value })
+    }
+    let call = std.meta.trait_call(mut b, s.target, sig.name, args)
+    if sig.fails.is_empty() { call } else { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call }) }
+}
+
+/// `if crip_fault == 0 { fail A } else if crip_fault == 1 { fail B } else { fail C }`
+priv fn fail_chain(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, faults: Vec<Fault>) -> std.meta.Expr fails { std.meta.Refused } {
+    let n = faults.len()
+    let chain = raise(mut b, s, sig, faults[n - 1])?
+    for k in 1..n {
+        let i = n - 1 - k
+        let here = raise(mut b, s, sig, faults[i])?
+        let picked = std.meta.eq_local_uint(mut b, "crip_fault", i)
+        chain = std.meta.if_expr(mut b, picked, here, chain)
+    }
+    chain
+}
+
+priv fn raise(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, f: Fault) -> std.meta.Expr fails { std.meta.Refused } {
+    let value = build(mut b, s, sig, f.ty, [], f.variant, f.fields, 0)?
+    std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value })
+}
+
+/// Lists what `def` can be raised as: a struct is one fault, an enum is one per variant.
+priv fn push_faults(mut out: Vec<Fault>, s: std.meta.Schema, op: str, def: std.meta.Def) fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    match info.shape {
+        .Struct { fields, .. } => out.push(Fault { label: info.name.clone(), ty: def, variant: .None, fields: fields.clone() }),
+        .Enum { variants, .. } => {
+            for v in variants {
+                if v.private { continue }
+                out.push(Fault { label: "${info.name}.${v.name}", ty: def, variant: .Some(v.name.clone()), fields: v.fields.clone() })
+            }
+        },
+        _ => fail refuse(op, "`crip.Rival` can't build the error `${info.path}`"),
+    }
+}
+
+/// Builds a struct or enum value for an error.
+priv fn build(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    sig: std.meta.FnSig,
+    ty: std.meta.Def,
+    type_args: Vec<std.meta.Ty>,
+    variant: Option<str>,
+    fields: Vec<std.meta.Field>,
+    depth: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let value = fill(mut b, s, sig, f.name, f.ty, depth)?
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+    }
+    match variant {
+        // `Odd(u64)` is built by calling it; `Denied { path }` by naming its fields.
+        .Some(v) => if std.meta.is_positional(fields) {
+            std.meta.positional_variant(mut b, ty, v, inits)
+        } else {
+            std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty, type_args: type_args.clone(), variant: v.clone(), fields: inits })
+        },
+        .None => std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty, type_args: type_args.clone(), fields: inits }),
+    }
+}
+
+/// A plausible value for an error's field: the operation's own argument when one has the same name
+/// and type (so a `NotFound { path }` names the path that was asked for), else a zero, an empty
+/// string or list, `false`, or the first variant.
+priv fn fill(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, name: str, ty: std.meta.Ty, depth: u64) -> std.meta.Expr fails { std.meta.Refused } {
+    let node = std.meta.ty_node(s, ty)
+    for p in sig.params {
+        if p.name == name && p.convention is .Read && same_plain(node, std.meta.ty_node(s, p.ty)) {
+            let arg = std.meta.local(mut b, p.name)
+            return if node is .Str { std.meta.copy_expr(mut b, arg) } else { arg }
+        }
+    }
+    match node {
+        .Str => std.meta.str_lit(mut b, ""),
+        .Bool => std.meta.bool_lit(mut b, false),
+        .Unit => std.meta.unit(mut b),
+        .Scalar { kind } => zero(mut b, kind),
+        .Named { def, args } => {
+            if std.meta.instance_item(s, ty, "std.Vec") is .Some(_) {
+                return std.meta.push_expr(mut b, std.meta.ExprNode.List { items: [], clause: .None })
+            }
+            let info = std.meta.def_info(s, def)
+            if depth >= MAX_FAULT_DEPTH { fail refuse(sig.name, "the error field `$name` nests too deeply for `crip.Rival` to build") }
+            match std.meta.instantiated_shape(mut b, s, def, args) {
+                .Struct { fields, .. } => build(mut b, s, sig, def, args, .None, fields, depth + 1)?,
+                .Enum { variants, .. } => {
+                    if variants.is_empty() { fail refuse(sig.name, "the error field `$name` has no value to build") }
+                    build(mut b, s, sig, def, args, .Some(variants[0].name.clone()), variants[0].fields, depth + 1)?
+                },
+                _ => fail refuse(sig.name, "`crip.Rival` can't build the error field `$name` (`${info.path}`)"),
+            }
+        },
+        _ => fail refuse(sig.name, "`crip.Rival` can't build the error field `$name`"),
+    }
+}
+
+priv fn same_plain(a: std.meta.TyNode, c: std.meta.TyNode) -> bool {
+    match a {
+        .Str => c is .Str,
+        .Bool => c is .Bool,
+        .Scalar { kind: x } => match c { .Scalar { kind: y } => x == y, _ => false },
+        _ => false,
+    }
+}
+
+priv fn zero(mut b: std.meta.Builder, kind: std.meta.Scalar) -> std.meta.Expr {
+    let lit: std.meta.Literal = match kind {
+        .U8 => .U8 { value: 0 },
+        .U16 => .U16 { value: 0 },
+        .U32 => .U32 { value: 0 },
+        .U64 => .U64 { value: 0 },
+        .I8 => .I8 { value: 0 },
+        .I16 => .I16 { value: 0 },
+        .I32 => .I32 { value: 0 },
+        .I64 => .I64 { value: 0 },
+        .F32 => .F32 { bits: 0 },
+        .F64 => .F64 { bits: 0 },
+        .F16 => .Float { bits: 0 },
+        .Bool => .Bool { value: false },
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit })
+}
+
+/// Whether a value of `ty` must be used exactly once, so the rival can neither drop nor resend it.
+priv fn is_linear(s: std.meta.Schema, ty: std.meta.Ty, depth: u64) -> bool {
+    if depth >= MAX_FAULT_DEPTH { return true }
+    match std.meta.ty_node(s, ty) {
+        .Named { def, args } => {
+            let own = match std.meta.def_info(s, def).shape {
+                .Struct { linear, .. } => linear,
+                .Enum { linear, .. } => linear,
+                _ => false,
+            }
+            if own { return true }
+            for a in args { if is_linear(s, a, depth + 1) { break true } } else { false }
+        },
+        .Tuple { items } => for a in items { if is_linear(s, a, depth + 1) { break true } } else { false },
+        .Array { elem, .. } => is_linear(s, elem, depth + 1),
+        .Buf { elem } => is_linear(s, elem, depth + 1),
+        _ => false,
+    }
+}

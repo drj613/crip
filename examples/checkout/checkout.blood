@@ -1,0 +1,50 @@
+/// A shop that takes a payment. `pay_naive` retries a timeout and can charge twice; `pay_keyed`
+/// sends the same key on the retry, so the payment service can tell it's the same charge.
+namespace checkout
+
+@derive(Copy, Eq, Show) pub struct Declined {}
+@derive(Copy, Eq, Show) pub struct Timeout {}
+
+@derive(crip.Rival)
+pub service Payments {
+    /// Takes `cents` for `order`. A repeated `key` is the same charge, not a new one; an empty
+    /// `key` is always new.
+    fn charge(order: str, cents: u64, key: str) fails { Declined, Timeout }
+    /// How many times `order` has been charged.
+    fn taken(order: str) -> u64
+}
+
+/// An honest in-memory payment service.
+pub layer Payments.Fake: Payments {
+    let taken_for: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    let keys: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn charge(order: str, _cents: u64, key: str) {
+        let seen = keys.with_mutex { ks =>
+            let had = !key.is_empty() && ks.contains(key)
+            ks.push(key.clone())
+            had
+        }
+        if !seen { taken_for.with_mutex { os => os.push(order.clone()) } }
+    }
+    fn taken(order: str) -> u64 {
+        taken_for.with_mutex { os => os.filter { o => o == order }.len() }
+    }
+}
+
+/// Retries once on a timeout. Looks right, and passes every ordinary test.
+pub fn pay_naive(order: str, cents: u64) needs { Payments } fails { Declined, Timeout } {
+    try { Payments.charge(order, cents, "")? } catch {
+        Timeout {} => Payments.charge(order, cents, "")?,
+        _ => ?,
+    }
+}
+
+/// The same retry, with a key.
+pub fn pay_keyed(order: str, cents: u64) needs { Payments } fails { Declined, Timeout } {
+    let key = "charge:$order"
+    try { Payments.charge(order, cents, key)? } catch {
+        Timeout {} => Payments.charge(order, cents, key)?,
+        _ => ?,
+    }
+}
