@@ -22,7 +22,7 @@ crip: naive checkout: 1 call, 4 attacks, 2 broke it
 Push this folder to a Git repository, tag it, then in your project:
 
 ```sh
-blood pkg add github:YOU/crip@v0.2.0
+blood pkg add github:drj613/crip@v0.2.0
 ```
 
 It needs no capabilities. To try the example here, run `blood test`.
