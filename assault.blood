@@ -155,13 +155,11 @@ pub fn Siege.finish(move s: Siege) -> Report { s.report.clone() }
 
 /// Every way to attack `c`, the call numbered `at`.
 priv fn attacks_on(c: Call, at: u64, honest: Vec<str>) -> Vec<Strike> {
-    let out: Vec<Strike> = []
-    for f in c.faults { out.push(Strike { at, attack: .Refuse, fault: f.clone() }) }
-    if c.can_lie {
-        for f in c.faults {
-            if !honest.contains(f) { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
-        }
+    let out: Vec<Strike> = [Strike { at, attack: .Refuse, fault: f.clone() } for f in c.moves.refuse]
+    for f in c.moves.lie {
+        if !honest.contains(f) { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
     }
-    if c.can_repeat { out.push(Strike { at, attack: .Repeat }) }
+    for t in c.moves.twist { out.push(Strike { at, attack: .Twist, fault: t.clone() }) }
+    if c.moves.repeat { out.push(Strike { at, attack: .Repeat }) }
     out
 }

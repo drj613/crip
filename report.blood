@@ -32,6 +32,7 @@ priv fn strike_text(s: Strike) -> str {
     match s.attack {
         .Refuse => "refused: never ran, reported ${s.fault}",
         .Lie => "lied: it worked, but reported ${s.fault}",
+        .Twist => "twisted: ${s.fault}, which is allowed but easy to forget",
         .Repeat => "repeated: ran twice",
     }
 }
@@ -55,6 +56,7 @@ priv fn one_text(s: Strike) -> str {
     match s.attack {
         .Refuse => "${s.at}:refuse:${s.fault}",
         .Lie => "${s.at}:lie:${s.fault}",
+        .Twist => "${s.at}:twist:${s.fault}",
         .Repeat => "${s.at}:repeat",
     }
 }
@@ -72,6 +74,7 @@ pub fn parse_plan(text: str) -> Option<Vec<Strike>> {
         let attack: Attack = match bits[1] {
             "refuse" => .Refuse,
             "lie" => .Lie,
+            "twist" => .Twist,
             "repeat" => .Repeat,
             _ => return .None,
         }

@@ -4,5 +4,6 @@ namespace crip
 /// Asks the plot what to do with a call to `op`, whose errors `faults` lists separated by commas.
 pub fn crip.internal.order(op: str, faults: str, can_lie: bool, can_repeat: bool) -> Order needs { Plot } {
     let list: Vec<str> = if faults.is_empty() { [] } else { faults.split(",") }
-    Plot.order(op, list, can_lie, can_repeat)
+    let lies: Vec<str> = if can_lie { list.clone() } else { [] }
+    Plot.order(op, Moves { refuse: list, lie: lies, repeat: can_repeat })
 }

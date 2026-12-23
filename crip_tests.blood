@@ -57,7 +57,7 @@ test "a rival passes calls through untouched when there is no plan" {
         assert load_under([]) == ("body of /a", ["load"])
         let calls = Plot.calls()
         assert calls.len() == 1 && calls[0].op == "Store.load" && calls[0].hit is .None
-        assert calls[0].faults == ["Missing", "Trouble.Busy", "Trouble.Denied", "Trouble.Odd", "Trouble.Many"]
+        assert calls[0].moves.refuse == ["Missing", "Trouble.Busy", "Trouble.Denied", "Trouble.Odd", "Trouble.Many"]
     }
 }
 
@@ -103,7 +103,7 @@ test "operations that can't be repeated or lied about say so" {
             Store.close(move Store.open("/a")?)
             Store.ping()
         }
-        let can = [(c.op.clone(), c.can_lie, c.can_repeat) for c in Plot.calls()]
+        let can = [(c.op.clone(), !c.moves.lie.is_empty(), c.moves.repeat) for c in Plot.calls()]
         assert can == [
             ("Store.read_into", true, false),
             ("Store.open", false, false),
@@ -126,8 +126,8 @@ test "a truce stops both the attacks and the recording" {
 
 priv layer Env.Rival: std.sys.Env needs { std.sys.Env, Plot } {
     fn var(name: str) -> Option<str> {
-        match Plot.order("Env.var", [], false, true) {
-            .Repeat => { let _ = std.sys.Env.var(name); std.sys.Env.var(name) },
+        match Plot.order("Env.var", .{ twist: ["unset"] }) {
+            .Twist { .. } => .None,
             _ => std.sys.Env.var(name),
         }
     }
@@ -139,6 +139,38 @@ test "a hand-written rival can wrap a std service" {
         Plot.begin([], 100)
         provide { std.sys.Env.Empty, Env.Rival } { assert std.sys.Env.var("HOME") is .None }
         assert Plot.calls().len() == 1
+    }
+}
+
+// ---- Separate moves ----
+
+/// Asks with different refusals, lies and twists, and says what was ordered.
+priv fn ordered(plan: str) -> Order needs { Plot } {
+    Plot.begin(parse_plan(plan) ?? [], 10)
+    Plot.order("Disk.write", Moves { refuse: ["Full", "Torn"], lie: ["Torn"], twist: ["short", "slow"] })
+}
+
+test "each attack is looked up in its own list" {
+    provide { Plot.Live } {
+        assert ordered("1:refuse:Torn") == .Refuse { fault: 1 }
+        assert ordered("1:lie:Torn") == .Lie { fault: 0 }
+        assert ordered("1:twist:slow") == .Twist { twist: 1 }
+        // Things this call can't do are never ordered, so the replay is reported as drifting.
+        for plan in ["1:lie:Full", "1:twist:Torn", "1:refuse:slow", "1:repeat"] { assert ordered(plan) == .Pass }
+    }
+}
+
+test "the search tries every move once and reports a twist" {
+    provide { Plot.Live } {
+        let r = assault("home", .{}) {
+            provide { std.sys.Env.Test, Env.Rival } {
+                std.sys.Env.TestControl.set("HOME", "/home/me")
+                if std.sys.Env.var("HOME") is .None { .Some("no home") } else { .None }
+            }
+        }
+        assert (r.calls, r.attacks) == (1, 1)
+        assert [plan_text(f.plan) for f in r.findings] == ["1:twist:unset"]
+        assert r.render().contains("<- twisted: unset, which is allowed but easy to forget")
     }
 }
 
@@ -241,11 +273,11 @@ test "a scene that changes between runs is reported as drifting" {
 }
 
 test "plans round-trip through text, and nonsense is refused" {
-    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat"] {
+    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short"] {
         let .Some(plan) = parse_plan(text) else { assert false; return }
         assert plan_text(plan) == text
     }
-    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X"] {
+    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X"] {
         assert parse_plan(text) is .None
     }
     provide { Plot.Live } {

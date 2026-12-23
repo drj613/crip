@@ -73,6 +73,7 @@ test "checkout never charges twice" {
 |---|---|---|
 | `refuse` | The call never runs and reports an error. Tried once per declared error. | Missing or wrong error handling |
 | `lie` | The call runs, then reports an error anyway, like a lost reply. | Retries that do the work twice |
+| `twist` | The caller gets a legal answer that's easy to forget, such as an unset variable or a short read. | Assumptions about the happy path |
 | `repeat` | The call runs twice and answers once, like a duplicate delivery. | Operations that aren't safe to repeat |
 
 Error fields are filled from the call's own arguments when the name and type match, else with zeros,
@@ -107,14 +108,18 @@ You can't derive on `std.sys.Env` or another package's service, but you can writ
 ```blood
 priv layer Env.Rival: std.sys.Env needs { std.sys.Env, crip.Plot } {
     fn var(name: str) -> Option<str> {
-        match crip.Plot.order("Env.var", [], false, true) {
-            .Repeat => { let _ = std.sys.Env.var(name); std.sys.Env.var(name) },
+        match crip.Plot.order("Env.var", .{ twist: ["unset"] }) {
+            .Twist { .. } => .None,
             _ => std.sys.Env.var(name),
         }
     }
     ..
 }
 ```
+
+`Moves` lists what the real service could do, as `refuse`, `lie`, `twist` and `repeat`. The number in
+`.Refuse { fault }`, `.Lie { fault }` or `.Twist { twist }` is a position in the matching list. List an
+error under `lie` only if the call can have happened anyway: a program that ran can't then be `NotFound`.
 
 For disks and networks, start with Blood's own `SimFs` and `SimNet`. They model crashes, torn writes
 and dropped packets, which crip doesn't.

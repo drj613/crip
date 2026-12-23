@@ -10,12 +10,15 @@ pub enum Attack {
     Refuse,
     /// The call happens; the caller gets a declared error anyway, as when a reply is lost.
     Lie,
+    /// The caller gets an answer the service is allowed to give but callers forget: an unset
+    /// variable, a short read, a non-zero exit. No error is involved.
+    Twist,
     /// The call happens twice; the caller gets the second answer, as with a duplicate delivery.
     Repeat,
 }
 
-/// Attack call number `at`, counting from 1. `fault` names the error to raise as `Call.faults`
-/// spells it (`Timeout`, `Error.Busy`), and is empty for `Repeat`.
+/// Attack call number `at`, counting from 1. `fault` names the error to raise or the twist to use,
+/// as the call's [[Moves]] spell it (`Timeout`, `Error.Busy`, `unset`), and is empty for `Repeat`.
 @derive(Eq)
 pub struct Strike {
     pub at: u64,
@@ -23,21 +26,33 @@ pub struct Strike {
     pub fault: str = "",
 }
 
-/// One call a rival saw: the operation, the errors it could be made to raise, and the attack that
-/// hit it.
+/// Every attack that makes sense on one call. A rival lists only what the real service could do, so
+/// a broken rule is always worth fixing: running a program can be refused with `NotFound`, but
+/// can't have run and then report it.
+@derive(Eq)
+pub struct Moves {
+    /// Errors that can mean the call never happened.
+    pub refuse: Vec<str> = [],
+    /// Errors that can be reported although the call happened.
+    pub lie: Vec<str> = [],
+    /// Legal answers callers forget, each under a short name.
+    pub twist: Vec<str> = [],
+    /// Whether the call can happen twice.
+    pub repeat: bool = false,
+}
+
+/// One call a rival saw: the operation, how it could be attacked, and the attack that hit it.
 @derive(Eq)
 pub struct Call {
     pub op: str,
-    pub faults: Vec<str>,
-    pub can_lie: bool,
-    pub can_repeat: bool,
+    pub moves: Moves,
     pub hit: Option<Strike>,
 }
 
-/// What a rival layer must do with the call it is about to make. `fault` indexes the errors it
-/// listed when it asked.
+/// What a rival layer must do with the call it is about to make. Each number is a position in the
+/// matching list of the [[Moves]] it asked with.
 @derive(Copy, Eq)
-pub enum Order { Pass, Refuse { fault: u64 }, Lie { fault: u64 }, Repeat }
+pub enum Order { Pass, Refuse { fault: u64 }, Lie { fault: u64 }, Twist { twist: u64 }, Repeat }
 
 priv struct PlotState {
     priv plan: Vec<Strike>,
@@ -50,8 +65,8 @@ priv struct PlotState {
 pub shareable service Plot {
     /// Starts a run that will follow `plan`, forgetting the last one.
     fn begin(plan: Vec<Strike>, max_calls: u64)
-    /// Records a call and says what to do with it.
-    fn order(op: str, faults: Vec<str>, can_lie: bool, can_repeat: bool) -> Order
+    /// Records a call that can be attacked with `moves`, and says what to do with it.
+    fn order(op: str, moves: Moves) -> Order
     /// Stops recording and attacking for the rest of the run.
     fn truce()
     /// Every call since `begin`, in order.
@@ -73,7 +88,7 @@ pub layer Plot.Live: Plot {
             s.truce = false
         }
     }
-    fn order(op: str, faults: Vec<str>, can_lie: bool, can_repeat: bool) -> Order {
+    fn order(op: str, moves: Moves) -> Order {
         state.with_mutex { s =>
             if s.truce { return .Pass }
             let at = s.calls.len() + 1
@@ -82,12 +97,12 @@ pub layer Plot.Live: Plot {
             let order: Order = .Pass
             let hit: Option<Strike> = .None
             for p in s.plan {
-                if p.at == at && order_for(p, faults, can_lie, can_repeat) is .Some(o) {
+                if p.at == at && (try order_for(p, moves)) is .Ok(o) {
                     order = o
                     hit = .Some(p.clone())
                 }
             }
-            s.calls.push(Call { op: op.clone(), faults: faults.clone(), can_lie, can_repeat, hit })
+            s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit })
             order
         }
     }
@@ -98,15 +113,12 @@ pub layer Plot.Live: Plot {
     }
 }
 
-/// The order that carries out `p` on a call with these abilities, or `.None` when it can't be.
-priv fn order_for(p: Strike, faults: Vec<str>, can_lie: bool, can_repeat: bool) -> Option<Order> {
-    if p.attack is .Repeat { return if can_repeat { .Some(.Repeat) } else { .None } }
-    let fault = for i in 0..faults.len() {
-        if faults[i] == p.fault { break i }
-    } else { return .None }
+/// The order that carries out `p` on a call open to `moves`. Fails when `moves` doesn't list it.
+priv fn order_for(p: Strike, moves: Moves) -> Order fails { std.NotFound } {
     match p.attack {
-        .Refuse => .Some(.Refuse { fault }),
-        .Lie => if can_lie { .Some(.Lie { fault }) } else { .None },
-        .Repeat => .None,
+        .Refuse => .Refuse { fault: moves.refuse.index_of(p.fault)? },
+        .Lie => .Lie { fault: moves.lie.index_of(p.fault)? },
+        .Twist => .Twist { twist: moves.twist.index_of(p.fault)? },
+        .Repeat => if moves.repeat { .Repeat } else { fail std.NotFound {} },
     }
 }
