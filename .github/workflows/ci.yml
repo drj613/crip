@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: "0.0.21"
+      # The commit of anomalyco/blood that BLOOD_VERSION was released from.
+      INSTALLER_COMMIT: 37743b769c9addf5c6ed0357caede6d6e8979992
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/${INSTALLER_COMMIT}/tools/install/install.sh" -o "${RUNNER_TEMP}/install.sh"
+          sh "${RUNNER_TEMP}/install.sh" --version "${BLOOD_VERSION}"
+          echo "${HOME}/.blood/bin" >>"${GITHUB_PATH}"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test

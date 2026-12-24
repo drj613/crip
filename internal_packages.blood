@@ -23,8 +23,9 @@ pub fn crip.internal.db_batch<T: std.Show, Op>(tx: T, ops: [Op]) -> Order needs 
     let len = ops.len()
     let lie: Vec<str> = []
     if scope.is_empty() && len > 0 { lie = ["Connection", "Timeout"] }
-    if scope.is_empty() && len > 1 { lie.push("Busy") }
-    in_tx("Db.run_batch", scope, "$len statements", Moves { refuse: ["Connection", "Busy", "Timeout"], lie })
+    let half = if scope.is_empty() && len > 1 { "Busy" } else { "" }
+    if !half.is_empty() { lie.push(half.clone()) }
+    in_tx("Db.run_batch", scope, "$len statements", Moves { refuse: ["Connection", "Busy", "Timeout"], lie, half })
 }
 
 /// A commit or savepoint of transaction `id`.
@@ -51,13 +52,17 @@ priv fn in_tx(op: str, scope: str, what: str, moves: Moves) -> Order needs { Plo
     if scope.is_empty() { return Plot.order(label(op, what), moves) }
     let mark = "[tx $scope]"
     let name = label("$op$mark", what)
+    let over = false
     if !Plot.truced() {
         for c in Plot.calls() {
-            if c.op.contains(mark) && c.hit is .Some(p) && p.attack is .Refuse && p.fault != "Busy" {
-                let _ = Plot.order(name, Moves {})
-                return .Refuse { fault: moves.refuse.len() }
-            }
+            if c.op == RESTART { over = false }
+            let ends = c.hit is .Some(p) && (p.attack is .Refuse || p.attack is .Outage) && p.fault != "Busy"
+            if c.op.contains(mark) && ends { over = true }
         }
+    }
+    if over {
+        let _ = Plot.order(name, Moves {})
+        return .Refuse { fault: moves.refuse.len() }
     }
     Plot.order(name, moves)
 }
@@ -91,10 +96,16 @@ pub fn crip.internal.http_body() -> Order needs { Plot } {
 
 pub fn crip.internal.http_closed() -> Order needs { Plot } { Plot.order("Client.close_body", Moves {}) }
 
-/// Several requests at once, the first of which fails alone.
+/// Several requests at once, the first of which fails alone (0), or all of which fail (1) when the
+/// program is dead or the server is down.
 pub fn crip.internal.http_batch<Req>(reqs: [Req]) -> Order needs { Plot } {
     let moves = if reqs.len() == 0 { Moves {} } else { Moves { refuse: ["Connect"], lie: ["Transport"] } }
-    Plot.order("Client.execute_all(${count(reqs.len(), "request")})", moves)
+    let order = Plot.order("Client.execute_all(${count(reqs.len(), "request")})", moves)
+    if !(order is .Refuse { .. }) { return order }
+    let calls = Plot.calls()
+    let last = calls[calls.len() - 1]
+    let alone = last.hit is .Some(p) && p.attack is .Refuse
+    .Refuse { fault: if alone { 0 } else { 1 } }
 }
 
 pub fn crip.internal.count<T>(items: [T]) -> u64 { items.len() }
@@ -103,6 +114,13 @@ pub fn crip.internal.count<T>(items: [T]) -> u64 { items.len() }
 pub fn crip.internal.first_unsent<T, E>(move rest: Vec<Result<T, E>>, move why: E) -> Vec<Result<T, E>> {
     let out: Vec<Result<T, E>> = [.Err(why)]
     for r in move rest { out.push(move r) }
+    out
+}
+
+/// The answers to `n` requests, none of which were sent.
+pub fn crip.internal.none_sent<T, E: std.Clone>(n: u64, why: E) -> Vec<Result<T, E>> {
+    let out: Vec<Result<T, E>> = []
+    for _ in 0..n { out.push(.Err(why.clone())) }
     out
 }
 

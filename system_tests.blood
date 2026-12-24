@@ -225,7 +225,89 @@ test "every attack on every file call can be carried out" {
             provide { std.sys.MemFs, Foe.Fs } { every_fs_call(); .None }
         }
         r.assert_survived()
-        assert (r.calls, r.attacks) == (48, 107)
+        assert (r.calls, r.attacks) == (48, 160)
+    }
+}
+
+/// Writes settings over the old ones, straight into the file.
+priv fn save_in_place(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/d/a", .Truncate)?
+    defer fs_close(move fd)
+    std.sys.Fs.write_all(fd, raw(text))?
+}
+
+/// Writes them to a second file and renames it over the first. With `flush`, waits for the disk.
+priv fn save_aside(text: str, flush: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    {
+        let fd = std.sys.Fs.open("/d/b", .Truncate)?
+        defer fs_close(move fd)
+        std.sys.Fs.write_all(fd, raw(text))?
+        if flush { std.sys.Fs.sync(fd, .Stable)? }
+    }
+    std.sys.Fs.rename("/d/b", "/d/a")?
+    if flush { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/d"))? }
+}
+
+priv fn settings_rule() -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/d/a") ?? ""
+    if text == "old!" || text == "new!" { .None } else { .Some("settings are \"$text\"") }
+}
+
+test "a crash halfway through a write is caught, and a rename survives it" {
+    provide { Plot.Live } {
+        let r = crip.assault("in place", .{ skip: ["refuse", "lie"] }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                std.sys.Fs.write("/d/a", raw("old!")) ?? ()
+                provide { Foe.Fs } {
+                    let _: Option<()> = try save_in_place("new!")
+                    Plot.restart()
+                    Plot.truce()
+                    settings_rule()
+                }
+            }
+        }
+        assert r.render().contains("<- crashed: half of it ran, then nothing until the restart")
+        assert [(plan_text(f.plan), f.rule.clone()) for f in r.findings] == [("2:crash", "settings are \"\""), ("2:crash:half", "settings are \"ne\"")]
+        crip.assault("aside", .{ depth: 2 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                std.sys.Fs.write("/d/a", raw("old!")) ?? ()
+                provide { Foe.Fs } {
+                    let _: Option<()> = try save_aside("new!", false)
+                    Plot.restart()
+                    let _: Option<()> = try save_aside("new!", false)
+                    Plot.truce()
+                    settings_rule()
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "with a simulated disk, a crash is a power cut that only a flushed save survives" {
+    provide { Plot.Live } {
+        let lost: u64 = 0
+        for seed in 0..8u64 {
+            for flush in [true, false] {
+                // The disk keeps whatever `seed` picks of what wasn't flushed.
+                let r = crip.assault("power cut", .{}) {
+                    provide { std.sim.SimDisk } {
+                        provide { std.sys.SimFs } {
+                            std.sys.Fs.make_dir_all("/d") ?? ()
+                            std.sys.Fs.write("/d/a", raw("old!")) ?? ()
+                            provide { Foe.Fs } { let _: Option<()> = try save_aside("new!", flush) }
+                            Plot.restart()
+                        }
+                        std.sim.Disk.crash(seed)
+                        Plot.truce()
+                        provide { std.sys.SimFs } { settings_rule() }
+                    }
+                }
+                if flush { r.assert_survived() } else if !r.survived() { lost += 1 }
+            }
+        }
+        assert lost > 0
     }
 }
 
@@ -419,7 +501,7 @@ test "every attack on a dialled exchange can be carried out" {
             }
         }
         r.assert_survived()
-        assert (r.calls, r.attacks) == (10, 18)
+        assert (r.calls, r.attacks) == (10, 19)
     }
 }
 

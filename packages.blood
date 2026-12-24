@@ -156,7 +156,7 @@ priv fn named(s: std.meta.Schema, path: str, hint: str) -> std.meta.Def fails { 
 @deriver(derive_http, outputs: ["layer {T}.Client"], uses: [
     Plot, Order,
     crip.internal.http_order, crip.internal.http_body, crip.internal.http_closed, crip.internal.http_batch,
-    crip.internal.short, crip.internal.count, crip.internal.first_unsent, crip.internal.first_lost,
+    crip.internal.short, crip.internal.count, crip.internal.first_unsent, crip.internal.none_sent, crip.internal.first_lost,
 ])
 pub trait HttpRival {}
 
@@ -189,6 +189,7 @@ priv fn http_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
     let broke_off = http_error(mut b, s, err, .None, "BodyRead", "")?
     let stalled = http_error(mut b, s, err, .None, "Timeout", "Idle")?
     let first_no_answer = http_error(mut b, s, err, .Some((first_method, first_url)), "Connect", "")?
+    let each_no_answer = http_error(mut b, s, err, .Some((first_method, first_url)), "Connect", "")?
     let first_reply_lost = http_error(mut b, s, err, .Some((first_method, first_url)), "Transport", "")?
 
     let open = call(mut b, svc, "open", "req")
@@ -201,6 +202,10 @@ priv fn http_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
     let rest = quote { $reqs[1..crip.internal.count($reqs)] }
     let all_but_first = std.meta.trait_call(mut b, svc, "execute_all", [std.meta.read_arg(rest), std.meta.read_arg(in_flight)])
 
+    let first_unsent = quote { crip.internal.first_unsent($all_but_first, $first_no_answer) }
+    let none_sent = quote { crip.internal.none_sent(crip.internal.count($reqs), $each_no_answer) }
+    let down = std.meta.eq_local_uint(mut b, FAULT, 1)
+
     let ops: Vec<std.meta.ImplFn> = [
         body("open", obey(mut b, u, quote { crip.internal.http_order($method, $url) }, quote { $open? }, .{
             refuse: .Some(raise_one(mut b, [no_answer, too_slow])),
@@ -212,7 +217,7 @@ priv fn http_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
         })),
         body("close_body", quote { match crip.internal.http_closed() { _ => $close? } }),
         body("execute_all", obey(mut b, u, quote { crip.internal.http_batch($reqs) }, all, .{
-            refuse: .Some(quote { crip.internal.first_unsent($all_but_first, $first_no_answer) }),
+            refuse: .Some(std.meta.if_expr(mut b, down, none_sent, first_unsent)),
             lie: .Some(quote { crip.internal.first_lost($all, $first_reply_lost) }),
         })),
     ]

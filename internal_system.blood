@@ -29,6 +29,10 @@ priv fn standing(op: str, until: str) -> str needs { Plot } {
 }
 
 pub fn crip.internal.len(bytes: [u8]) -> u64 { bytes.len() }
+/// Asks about a write of a whole buffer, which can fail or be cut off with half of it done.
+pub fn crip.internal.torn_order(op: str, fault: str) -> Order needs { Plot } {
+    Plot.order(op, Moves { refuse: [fault.clone()], lie: [fault.clone()], half: fault.clone() })
+}
 /// How much of a write lands before it fails partway.
 pub fn crip.internal.half(bytes: [u8]) -> u64 { bytes.len() / 2 }
 /// The cap that makes a read of up to `max` bytes come up short.
@@ -214,6 +218,7 @@ pub fn crip.internal.send_order(op: str, fd: std.os.Fd, len: u64, whole: bool) -
     Plot.order(name, Moves {
         refuse: ["BrokenPipe", "ECONNRESET"],
         lie: if whole { ["ECONNRESET"] } else { [] },
+        half: if whole { "ECONNRESET" } else { "" },
         twist: if whole || len < 2 { [] } else { ["short"] },
     })
 }
@@ -250,14 +255,14 @@ pub fn crip.internal.no_addrs() -> Vec<std.sys.Ipv4Addr> { [] }
 
 /// Input that ended stays ended.
 pub fn crip.internal.stdin_order(op: str) -> Order needs { Plot } {
-    let ended = standing("Stdio.read_in", "") == "closed" || standing("Stdio.read_in_max", "") == "closed"
+    let ended = standing("Stdio.read_in", RESTART) == "closed" || standing("Stdio.read_in_max", RESTART) == "closed"
     if ended { let _ = Plot.order(op, Moves {}); return .Twist { twist: 1 } }
     Plot.order(op, Moves { refuse: ["EIO"], twist: ["short", "closed"] })
 }
 /// `"BrokenPipe,ENOSPC"`, and always `BrokenPipe` once whatever was reading is gone.
 pub fn crip.internal.stdout_order(op: str) -> Order needs { Plot } {
-    if standing(op, "") == "BrokenPipe" { let _ = Plot.order(op, Moves {}); return .Refuse { fault: 0 } }
-    Plot.order(op, Moves { refuse: ["BrokenPipe", "ENOSPC"], lie: ["ENOSPC"] })
+    if standing(op, RESTART) == "BrokenPipe" { let _ = Plot.order(op, Moves {}); return .Refuse { fault: 0 } }
+    Plot.order(op, Moves { refuse: ["BrokenPipe", "ENOSPC"], lie: ["ENOSPC"], half: "ENOSPC" })
 }
 pub fn crip.internal.is_tty(fd: i32, really: bool) -> bool needs { Plot } {
     if Plot.order_once("Stdio.is_tty($fd)", Moves { twist: ["flipped"] }) is .Twist { .. } { !really } else { really }

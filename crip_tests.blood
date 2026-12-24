@@ -275,6 +275,152 @@ test "only replays a single attack" {
     }
 }
 
+test "a skip can name one call and leave the same error on others alone" {
+    provide { Plot.Live } {
+        let tried = [assault("s", .{ skip: [s.clone()] }) { twice() }.attacks for s in ["Missing", "Store.load:Missing", "Store.ping:repeat", "repeat", "Store.load:lie", "Store.ping:crash"]]
+        let all = assault("all", .{}) { twice() }.attacks
+        // `load` is refused with and lies about each of five errors and repeats; `ping` only repeats.
+        assert all == 12 && tried == [10, 10, 11, 10, 7, 12]
+        for typo in ["Store.ping:Missing", "Store.laod:Missing", "Store.laod:outage"] {
+            assert assault("typo", .{ skip: [typo.clone()] }) { twice() }.render().contains("can report \"$typo\"")
+        }
+    }
+}
+
+test "showing a report prints its counts, broken or not" {
+    provide { Plot.Live } {
+        let r = assault("twice", .{}) { twice() }
+        assert r.survived() && "$r" == "crip: twice: 2 calls, 12 attacks, 0 broke it\n"
+    }
+}
+
+// ---- Crashes ----
+
+/// Loads, pings, saves and closes, then starts again and says what ran.
+priv fn worked_then_restarted() -> Vec<str> needs { Plot } {
+    provide { Tally.Live, Store.Fake, Store.Rival } {
+        let ticket: Result<Ticket, Trouble> = try Store.open("/a")
+        Store.ping()
+        let _: Option<Option<Vec<u8>>> = try Store.save("/a", [1, 2])
+        match move ticket { .Ok(t) => Store.close(move t), .Err(_) => {} }
+        Plot.restart()
+        let _: Option<str> = try Store.load("/a")
+        Tally.seen()
+    }
+}
+
+test "after a crash nothing runs until the restart, except closing what was open" {
+    provide { Plot.Live } {
+        let cases: Vec<(str, Vec<str>)> = [
+            ("1:crash", ["load"]),
+            ("2:crash", ["open", "close 7", "load"]),
+            ("3:crash", ["open", "ping", "close 7", "load"]),
+        ]
+        for (plan, ran) in cases {
+            Plot.begin(parse_plan(plan) ?? [], 100)
+            assert !Plot.crashed()
+            assert worked_then_restarted() == ran
+            assert Plot.crashed()
+        }
+    }
+}
+
+test "a crashed program may try far more calls than a live one, and they aren't all recorded" {
+    provide { Plot.Live } {
+        Plot.begin([Strike { at: 1, attack: .Crash }], 10)
+        assert save_with(9_999) is .Some(_)
+        Plot.restart()
+        assert save_with(1) is .None
+        assert Plot.calls().len() == 103
+    }
+}
+
+test "only calls before a restart are crashed, and only when the scene restarts" {
+    provide { Plot.Live } {
+        let r = assault("restarted", .{ skip: ["refuse", "lie", "repeat"] }) { let _ = worked_then_restarted(); .None }
+        r.assert_survived()
+        // Open, ping and save. A close still happens, and the load comes after the restart.
+        assert (r.calls, r.attacks) == (6, 3)
+        assert assault("not restarted", .{ skip: ["refuse", "lie", "repeat"] }) { twice() }.attacks == 0
+    }
+}
+
+test "a report shows what a crash kept from running" {
+    provide { Plot.Live } {
+        let r = assault("crash", .{ only: "2:crash" }) { let _ = worked_then_restarted(); .Some("bad") }
+        let text = r.render()
+        assert text.contains("call 2  Store.ping  <- crashed: nothing runs until the restart\n    call 3  Store.save  <- never ran\n")
+        assert text.contains("call 5  restart\n    call 6  Store.load\n")
+    }
+}
+
+test "depth 2 crashes the recovery too, when the scene restarts twice" {
+    provide { Plot.Live } {
+        let r = assault("two restarts", .{ depth: 2, skip: ["repeat"] }) {
+            provide { Tally.Live, Store.Fake, Store.Rival } {
+                for i in 0..3u64 { if i > 0 { Plot.restart() }; Store.ping() }
+                if Tally.seen().len() == 1 { .Some("two crashes") } else { .None }
+            }
+        }
+        assert [plan_text(f.plan) for f in r.findings] == ["1:crash+3:crash"]
+        assert r.attacks == 3
+    }
+}
+
+test "a scene that only restarts has nothing to attack" {
+    provide { Plot.Live } {
+        assert assault("idle", .{}) { Plot.restart(); .None }.problem is .Some(.NoCalls)
+    }
+}
+
+// ---- Outages ----
+
+/// Saves, trying up to `tries` times, then notes that it gave up.
+priv fn save_with(tries: u64) -> Option<str> needs { Plot } {
+    provide { Tally.Live, Store.Fake, Store.Rival } {
+        let saved = for _ in 0..tries {
+            let got: Option<Option<Vec<u8>>> = try Store.save("/a", [1])
+            if got is .Some(_) { break true }
+        } else { false }
+        if saved { .None } else { .Some("gave up") }
+    }
+}
+
+test "an outage beats the retry that one failure doesn't" {
+    provide { Plot.Live } {
+        let r = assault("retries", .{ skip: ["lie", "repeat"] }) { save_with(3) }
+        assert [plan_text(f.plan) for f in r.findings] == ["1:outage:Trouble.Busy", "1:outage:Trouble.Denied", "1:outage:Trouble.Odd", "1:outage:Trouble.Many"]
+        assert r.attacks == 8
+        assert r.render().contains("call 1  Store.save  <- outage: never ran, and reports Trouble.Busy from now on\n    call 2  Store.save  <- never ran\n")
+        // One failure already breaks it, so there is no need to try an outage.
+        assert assault("no retry", .{ skip: ["lie", "repeat"] }) { save_with(1) }.attacks == 4
+        assert assault("skipped", .{ skip: ["lie", "repeat", "outage"] }) { save_with(3) }.survived()
+    }
+}
+
+test "an outage ends at a restart, and in time for code that never gives up" {
+    provide { Plot.Live } {
+        Plot.begin([Strike { at: 1, attack: .Outage, fault: "Trouble.Busy" }], 1_000)
+        assert save_with(1_000) is .None
+        assert Plot.calls().len() == 102
+        Plot.begin([Strike { at: 1, attack: .Outage, fault: "Trouble.Busy" }], 10)
+        assert save_with(1) is .Some(_)
+        Plot.restart()
+        assert save_with(1) is .None
+    }
+}
+
+test "errors about what was asked for, such as a missing file, don't last" {
+    provide { Plot.Live } {
+        let r = assault("missing", .{ skip: ["lie", "repeat"] }) {
+            for _ in 0..2u64 { let _ = Plot.order("Fs.read", Moves { refuse: ["NotFound", "EIO"] }) }
+            .None
+        }
+        // Both calls refused in both ways, and one outage of `EIO`.
+        assert r.attacks == 5
+    }
+}
+
 // ---- Setups that would otherwise pass for the wrong reason ----
 
 test "the plan under way can be read from inside the scene" {
@@ -323,11 +469,11 @@ test "a scene that changes between runs is reported as drifting" {
 }
 
 test "plans round-trip through text, and nonsense is refused" {
-    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short"] {
+    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short", "1:crash+5:crash:half", "2:outage:Timeout"] {
         let .Some(plan) = parse_plan(text) else { assert false; return }
         assert plan_text(plan) == text
     }
-    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X"] {
+    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:half:x"] {
         assert parse_plan(text) is .None
     }
     provide { Plot.Live } {

@@ -78,7 +78,7 @@ priv fn rival_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 /// The body of one operation:
 ///
 /// ```text
-/// match crip.internal.order("Pay.charge", "Declined,Timeout", can_lie, can_repeat) {
+/// match crip.internal.order("Pay.charge", "Declined,Timeout", can_lie, can_repeat, can_drop) {
 ///     .Pass             => Pay.charge(id, cents)?,
 ///     .Refuse { fault } => if fault == 0 { fail Declined { .. } } else { fail Timeout { .. } },
 ///     .Lie { fault }    => { let _ = Pay.charge(id, cents)?; <the same failures> },
@@ -99,6 +99,9 @@ priv fn op_body(mut b: std.meta.Builder, s: std.meta.Schema, u: Uses, service: s
     } else { true }
     let can_lie = faults.len() > 0 && droppable
     let can_repeat = droppable && resendable
+    let can_drop = faults.is_empty() && std.meta.ty_node(s, sig.return_type) is .Unit && for p in sig.params {
+        if p.convention is .Move && is_linear(s, p.ty, 0) { break false }
+    } else { true }
 
     let labels: Vec<str> = [f.label.clone() for f in faults]
     let ask_args: Vec<std.meta.CallArg> = [
@@ -106,6 +109,7 @@ priv fn op_body(mut b: std.meta.Builder, s: std.meta.Schema, u: Uses, service: s
         std.meta.read_arg(std.meta.str_lit(mut b, std.text.join(labels, ","))),
         std.meta.read_arg(std.meta.bool_lit(mut b, can_lie)),
         std.meta.read_arg(std.meta.bool_lit(mut b, can_repeat)),
+        std.meta.read_arg(std.meta.bool_lit(mut b, can_drop)),
     ]
     let ask = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: u.ask, type_args: [], has_member: false, member: "", args: ask_args })
 
@@ -126,6 +130,7 @@ priv fn op_body(mut b: std.meta.Builder, s: std.meta.Schema, u: Uses, service: s
         let repeat_body = discard_then(mut b, sig.return_type, first, second)
         arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Repeat", ""), repeat_body))
     }
+    if can_drop { arms.push(std.meta.arm(mut b, order_pat(mut b, u, "Drop", ""), std.meta.unit(mut b))) }
     let pass = forward(mut b, s, sig, false)
     arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), pass))
     std.meta.match_expr(mut b, ask, arms)

@@ -9,6 +9,11 @@ pub fn Report.assert_survived(r: Report) needs { std.test.Asserts } {
     if r.survived() { assert true } else { std.test.fail_msg(r.render()) }
 }
 
+/// So that `dbg(crip.assault(...) { ... }).assert_survived()` prints the report, pass or fail.
+impl std.Show for Report {
+    fn show(r: Report, mut out: str) { out.push(r.render()) }
+}
+
 /// The report as text: what broke, which attack did it, the calls around it, and how to replay it.
 /// Attacks that broke the same rule are listed together, with the calls of the first.
 pub fn Report.render(r: Report) -> str {
@@ -42,7 +47,8 @@ priv fn push_calls(mut out: str, calls: Vec<Call>) {
         if hidden > 0 { out.push("    ... ${count(hidden, "call")}\n") }
         hidden = 0
         out.push("    call ${i + 1}  ${calls[i].op}")
-        if calls[i].hit is .Some(hit) { out.push("  <- ${strike_text(hit)}") }
+        if calls[i].hit is .Some(hit) { out.push("  <- ${strike_text(hit, calls[i].moves)}") }
+        if calls[i].down { out.push("  <- never ran") }
         out.push("\n")
     }
     if hidden > 0 { out.push("    ... ${count(hidden, "call")}\n") }
@@ -57,12 +63,14 @@ priv fn near_hit(calls: Vec<Call>, i: u64) -> bool {
 
 priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
 
-priv fn strike_text(s: Strike) -> str {
+priv fn strike_text(s: Strike, moves: Moves) -> str {
     match s.attack {
         .Refuse => "refused: never ran, reported ${s.fault}",
-        .Lie => "lied: it worked, but reported ${s.fault}",
+        .Lie => if s.fault == moves.half { "failed halfway: half of it ran, then reported ${s.fault}" } else { "lied: it worked, but reported ${s.fault}" },
         .Twist => "twisted: ${s.fault}, which is allowed but easy to forget",
         .Repeat => "repeated: ran twice",
+        .Crash => if s.fault == "half" { "crashed: half of it ran, then nothing until the restart" } else { "crashed: nothing runs until the restart" },
+        .Outage => "outage: never ran, and reports ${s.fault} from now on",
     }
 }
 
@@ -84,11 +92,30 @@ pub fn plan_text(plan: Vec<Strike>) -> str {
 }
 
 priv fn one_text(s: Strike) -> str {
-    match s.attack {
-        .Refuse => "${s.at}:refuse:${s.fault}",
-        .Lie => "${s.at}:lie:${s.fault}",
-        .Twist => "${s.at}:twist:${s.fault}",
-        .Repeat => "${s.at}:repeat",
+    let text = "${s.at}:${attack_name(s.attack)}"
+    if s.fault.is_empty() { text } else { "$text:${s.fault}" }
+}
+
+priv fn attack_name(a: Attack) -> str {
+    match a {
+        .Refuse => "refuse",
+        .Lie => "lie",
+        .Twist => "twist",
+        .Repeat => "repeat",
+        .Crash => "crash",
+        .Outage => "outage",
+    }
+}
+
+priv fn attack_named(name: str) -> Option<Attack> {
+    match name {
+        "refuse" => .Some(.Refuse),
+        "lie" => .Some(.Lie),
+        "twist" => .Some(.Twist),
+        "repeat" => .Some(.Repeat),
+        "crash" => .Some(.Crash),
+        "outage" => .Some(.Outage),
+        _ => .None,
     }
 }
 
@@ -102,16 +129,15 @@ pub fn parse_plan(text: str) -> Option<Vec<Strike>> {
         let .Some(at) = (try std.num.parse_u64(bits[0])).ok() else { return .None }
         if at <= last { return .None }
         last = at
-        let attack: Attack = match bits[1] {
-            "refuse" => .Refuse,
-            "lie" => .Lie,
-            "twist" => .Twist,
-            "repeat" => .Repeat,
-            _ => return .None,
+        let .Some(attack) = attack_named(bits[1]) else { return .None }
+        let fault = if bits.len() == 3 { bits[2].clone() } else { "" }
+        let fits = match attack {
+            .Repeat => bits.len() == 2,
+            .Crash => bits.len() == 2 || fault == "half",
+            _ => !fault.is_empty(),
         }
-        let want = if attack is .Repeat { 2 } else { 3 }
-        if bits.len() != want || (want == 3 && bits[2].is_empty()) { return .None }
-        plan.push(Strike { at, attack, fault: if want == 3 { bits[2].clone() } else { "" } })
+        if !fits || bits.len() > 3 { return .None }
+        plan.push(Strike { at, attack, fault })
     }
     .Some(plan)
 }

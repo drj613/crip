@@ -117,7 +117,7 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     Plot, Order, std.sys.Fs,
     crip.internal.io_order, crip.internal.io_fault,
     std.Option,
-    crip.internal.os_name, crip.internal.half, crip.internal.short,
+    crip.internal.os_name, crip.internal.half, crip.internal.torn_order, crip.internal.short,
     crip.internal.rename_refusals, crip.internal.lock_refusals, crip.internal.open_refusals, crip.internal.read_order,
     crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed, crip.internal.new_seed,
 ])
@@ -770,7 +770,7 @@ priv fn torn(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, 
     let path = std.meta.str_lit(mut b, "")
     let label = std.meta.str_lit(mut b, "$service.$op")
     let faults = std.meta.str_lit(mut b, fault)
-    let ask = quote { crip.internal.io_order($label, $path, $faults, $faults) }
+    let ask = quote { crip.internal.torn_order($label, $faults) }
     failing(mut b, op, ask, go, half, path, faults, fault)
 }
 /// `close` gives the handle up whatever it answers, so it can report an error but never be refused.

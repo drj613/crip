@@ -149,6 +149,54 @@ test "a refused request is never sent, names its address, and a body can come in
     }
 }
 
+test "when the server is down, no request of several is sent" {
+    provide { crip.Plot.Live } {
+        for plan in ["1:outage:Connect", "1:crash"] {
+            crip.Plot.begin(crip.parse_plan(plan) ?? [], 100)
+            provide { http.Client.Stub(.empty()), foe.Client } {
+                let two = [http.ClientRequest.post("https://x.test/a"), http.ClientRequest.post("https://x.test/b")]
+                for _ in 0..2u64 {
+                    let out = http.Client.execute_all(two, 0)
+                    assert out.len() == 2 && out[0] is .Err(_) && out[1] is .Err(_)
+                }
+                assert http.ClientStubCtrl.request_count() == 0
+            }
+        }
+    }
+}
+
+test "a connection lost for good ends its transaction, and fails the next one until a restart" {
+    provide { crip.Plot.Live } {
+        crip.Plot.begin([.{ at: 2, attack: .Outage, fault: "Connection" }], 100)
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+            let id = sql.Db.begin(.Deferred)?
+            assert (try sql.Db.run(.In(id), .Exec, "CREATE TABLE a(n INTEGER)", [], 0)) is .Err(.Connection)
+            assert (try sql.Db.commit(id)) is .Err(.Transaction)
+            sql.Db.rollback(id)?
+            assert (try sql.Db.begin(.Deferred)) is .Err(.Connection)
+            crip.Plot.restart()
+            sql.Db.commit(sql.Db.begin(.Deferred)?)?
+        }
+    }
+}
+
+test "a payment that records its id survives a crash and running it again" {
+    provide { crip.Plot.Live } {
+        crip.assault("payment after a crash", .{ depth: 2 }) {
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+                sql.exec_script(TABLES) ?? ()
+                provide { foe.Db } {
+                    pay_once("t1") ?? ()
+                    crip.Plot.restart()
+                    pay_once("t1") ?? ()
+                    crip.Plot.truce()
+                    audit()
+                }
+            }
+        }.assert_survived()
+    }
+}
+
 test "one request of several can fail alone, unsent or with its reply lost" {
     provide { crip.Plot.Live } {
         let cases: Vec<(crip.Attack, str, u64)> = [(.Refuse, "Connect", 1), (.Lie, "Transport", 2)]

@@ -9,7 +9,8 @@ pub struct Options {
     /// Errors that always tell the truth, so are never used to lie. A payment that answers
     /// `Declined` really wasn't taken; one that answers `Timeout` may have been.
     pub honest: Vec<str> = [],
-    /// Attacks that can't happen here, so are never tried: an error or twist by name, or `repeat`.
+    /// Attacks that can't happen here, so are never tried: an error, a twist, or a kind of attack such
+    /// as `repeat`. `"Fs.list:NotFound"` skips it only on calls whose name contains `Fs.list`.
     pub skip: Vec<str> = [],
     /// Attacks only calls whose name contains this, such as `"Fs.write"` or `"/orders.json"`, for code
     /// that makes too many calls to attack them all.
@@ -52,7 +53,7 @@ pub enum Problem {
 
 pub struct Report {
     pub name: str,
-    /// Calls the untouched run made.
+    /// Calls the untouched run made, counting a restart as one.
     pub calls: u64,
     /// Attacks carried out.
     pub attacks: u64,
@@ -138,7 +139,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
             s.report.problem = .Some(.BrokenAlready { rule: rule.clone() })
             return
         }
-        if calls.is_empty() {
+        if calls.all({ c => c.op == RESTART }) {
             s.report.problem = .Some(.NoCalls)
             return
         }
@@ -157,11 +158,16 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
         s.report.findings.push(Finding { rule: rule.clone(), plan: plan.clone(), calls: calls.clone() })
         return
     }
-    if s.replaying || plan.len() >= options.depth { return }
+    if s.replaying { return }
+    if outlasting(plan, calls, options) is .Some(longer) { s.queue.push_back(longer) }
+    if plan.len() >= options.depth { return }
     let from = if plan.is_empty() { 0 } else { plan[plan.len() - 1].at }
-    for i in from..calls.len() {
-        if !calls[i].op.contains(options.target) { continue }
-        for next in attacks_on(calls[i], i + 1, options) {
+    let dead = false
+    for i in 0..calls.len() {
+        if calls[i].hit is .Some(p) && p.attack is .Crash { dead = true }
+        if calls[i].op == RESTART { dead = false }
+        if i < from || dead || calls[i].down || !calls[i].op.contains(options.target) { continue }
+        for next in attacks_on(calls[i], i + 1, restarts_after(calls, i), options) {
             let longer = plan.clone()
             longer.push(next.clone())
             s.queue.push_back(longer)
@@ -171,16 +177,61 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
 
 pub fn Siege.finish(move s: Siege) -> Report { s.report.clone() }
 
-/// Every way to attack `c`, the call numbered `at`.
-priv fn attacks_on(c: Call, at: u64, options: Options) -> Vec<Strike> {
-    let skip = options.skip
-    let out: Vec<Strike> = [Strike { at, attack: .Refuse, fault: f.clone() } for f in c.moves.refuse if !skip.contains(f)]
-    for f in c.moves.lie {
-        if !options.honest.contains(f) && !skip.contains(f) { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
+/// Whether the program is started again after call `i`, so that it's worth crashing there.
+priv fn restarts_after(calls: Vec<Call>, i: u64) -> bool {
+    for j in i..calls.len() { if calls[j].op == RESTART { return true } }
+    false
+}
+
+/// `plan`, whose last attack refused a call and broke nothing, with that error lasting. `.None` when no
+/// later call could tell the difference, or when the error isn't one that lasts.
+priv fn outlasting(plan: Vec<Strike>, calls: Vec<Call>, options: Options) -> Option<Vec<Strike>> {
+    if plan.is_empty() { return .None }
+    let last = plan[plan.len() - 1].clone()
+    let op = calls[last.at - 1].op.clone()
+    if !(last.attack is .Refuse) || is_answer(last.fault) { return .None }
+    let outage = Strike { at: last.at, attack: .Outage, fault: last.fault.clone() }
+    if skipped(options, op, outage) { return .None }
+    for i in last.at..calls.len() {
+        let c = calls[i]
+        if c.op == RESTART { return .None }
+        if service_of(c.op) == service_of(op) && c.moves.refuse.contains(last.fault) {
+            let out: Vec<Strike> = plan[0..plan.len() - 1].to_vec()
+            out.push(outage)
+            return .Some(out)
+        }
     }
-    for t in c.moves.twist { if !skip.contains(t) { out.push(Strike { at, attack: .Twist, fault: t.clone() }) } }
-    if c.moves.repeat && !skip.contains("repeat") { out.push(Strike { at, attack: .Repeat }) }
+    .None
+}
+
+/// Every way to attack `c`, the call numbered `at`, but for the ones `options` rules out.
+priv fn attacks_on(c: Call, at: u64, can_crash: bool, options: Options) -> Vec<Strike> {
+    [a.clone() for a in all_attacks(c, at, can_crash)
+        if !skipped(options, c.op, a) && !(a.attack is .Lie && options.honest.contains(a.fault))]
+}
+
+priv fn all_attacks(c: Call, at: u64, can_crash: bool) -> Vec<Strike> {
+    let out: Vec<Strike> = [Strike { at, attack: .Refuse, fault: f.clone() } for f in c.moves.refuse]
+    for f in c.moves.lie { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
+    for t in c.moves.twist { out.push(Strike { at, attack: .Twist, fault: t.clone() }) }
+    if c.moves.repeat { out.push(Strike { at, attack: .Repeat }) }
+    if can_crash && dead_order(c.moves) != .Pass { out.push(Strike { at, attack: .Crash }) }
+    if can_crash && !c.moves.half.is_empty() { out.push(Strike { at, attack: .Crash, fault: "half" }) }
     out
+}
+
+priv fn skipped(options: Options, op: str, a: Strike) -> bool {
+    options.skip.any({ entry =>
+        let (call, name) = skip_parts(entry)
+        op.contains(call) && (name == a.fault || name == attack_name(a.attack))
+    })
+}
+
+/// `"Fs.list:NotFound"` as a call and a name. The call is empty when `entry` is only a name.
+priv fn skip_parts(entry: str) -> (str, str) {
+    let parts = entry.split(":")
+    let name = parts[parts.len() - 1].clone()
+    (std.text.join(parts[0..parts.len() - 1].to_vec(), ":"), name)
 }
 
 /// The first name in `honest` or `skip` that none of `calls` offers, most likely a typo.
@@ -188,12 +239,14 @@ priv fn unknown_name(options: Options, calls: Vec<Call>) -> Option<str> {
     for name in options.honest {
         if !calls.any({ c => c.moves.refuse.contains(name) || c.moves.lie.contains(name) }) { return .Some(name.clone()) }
     }
-    for name in options.skip {
+    for entry in options.skip {
+        let (call, name) = skip_parts(entry)
+        // A kind of attack is no typo, even where no call is open to it.
+        let kind = attack_named(name) is .Some(_)
         let known = calls.any({ c =>
-            c.moves.refuse.contains(name) || c.moves.lie.contains(name) || c.moves.twist.contains(name) ||
-                (name == "repeat" && c.moves.repeat)
+            c.op.contains(call) && (kind || all_attacks(c, 1, false).any({ a => name == a.fault || name == attack_name(a.attack) }))
         })
-        if !known { return .Some(name.clone()) }
+        if !known { return .Some(entry.clone()) }
     }
     .None
 }
