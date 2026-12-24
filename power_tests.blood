@@ -439,6 +439,7 @@ test "the report says what became of each file" {
         (.Some("new!"), .Some("old!"), .Some("n"), "/a has its first 1 of 4 bytes"),
         (.Some("new!"), .Some("old!"), .Some("ne\u{0}\u{0}"), "/a has zeros after its first 2 bytes"),
         (.Some("new!"), .Some("old!"), .Some("ne\u{0}!"), "/a is part old, part new"),
+        (.Some("new!"), .Some("old!"), .Some("ne\u{0}"), "/a is part old, part new"),
     ]
     for (was, flushed, now, said) in cases { assert fate("/a", bytes_of(was), bytes_of(flushed), bytes_of(now)) == said }
 }

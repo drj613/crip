@@ -4,6 +4,8 @@ namespace crip
 
 pub linear struct Key { id: u64 }
 
+@derive(Eq, Show) pub enum Stuck { Shut, priv Rusted, Lost }
+
 /// `Key` can't be dropped or copied, wherever in a type it sits.
 @derive(Rival)
 pub shareable service Locks {
@@ -13,6 +15,7 @@ pub shareable service Locks {
     fn turn(move key: (u64, Key))
     fn look(key: Key)
     fn hand(move id: (u64, str))
+    fn check() fails { Stuck }
 }
 
 priv layer Locks.Fake: Locks {
@@ -22,6 +25,7 @@ priv layer Locks.Fake: Locks {
     fn turn(move key: (u64, Key)) { let (_, k) = move key; spend(move k) }
     fn look(_key: Key) {}
     fn hand(move _id: (u64, str)) {}
+    fn check() {}
 }
 
 priv fn spend(move k: Key) { let Key { .. } = move k }
@@ -36,6 +40,7 @@ test "a call that takes or answers something that can't be copied is never repea
         match Locks.maybe()? { .Some(k) => spend(move k), .None => {} }
         Locks.turn(move (2, Key { id: 4 }))
         Locks.hand(move (3, "three"))
+        Locks.check()?
         let can = [(c.op.clone(), !c.moves.lie.is_empty(), c.moves.repeat, c.moves.drop) for c in Plot.calls()]
         assert can == [
             ("Locks.pair", false, false, false),
@@ -44,7 +49,11 @@ test "a call that takes or answers something that can't be copied is never repea
             ("Locks.maybe", false, false, false),
             ("Locks.turn", false, false, false),
             ("Locks.hand", false, true, true),
+            // This one reports its failures, so it can't fail without a word.
+            ("Locks.check", true, true, false),
         ]
+        // A variant no other package can name is never used.
+        assert Plot.calls()[6].moves.refuse == ["Stuck.Shut", "Stuck.Lost"]
     }
 }
 

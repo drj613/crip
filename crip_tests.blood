@@ -847,6 +847,25 @@ test "a run that drifted is neither an attack nor a finding" {
 
 // ---- Power cuts, without a disk ----
 
+test "a power cut before a run begins does nothing" {
+    provide { Plot.Live } {
+        assert Plot.cut().is_empty()
+        assert Plot.calls().is_empty()
+    }
+}
+
+test "replaying a cut that lost nothing still reports the rule it broke" {
+    provide { Plot.Live } {
+        let r = assault("replay", .{ only: "2:cut:lost" }) {
+            let _ = Plot.order("A.a", Moves {})
+            let cut = Plot.cut()
+            Plot.note(NOTHING_LOST, if cut.is_empty() { ["lost"] } else { [] })
+            if cut.is_empty() { .None } else { .Some("bad") }
+        }
+        assert r.problem is .None && r.findings.len() == 1
+    }
+}
+
 /// Makes two calls that can be twisted, then cuts the power of a disk that can lose everything, or all but
 /// one thing. Says what the calls answered and what was lost.
 priv fn work_and_cut() -> (bool, bool, str) needs { Plot } {
