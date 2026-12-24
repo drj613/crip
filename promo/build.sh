@@ -14,7 +14,7 @@ for n in wide tall; do
   size=1280:720; [ "$n" = wide ] || size=720:1280
   in=(ffmpeg -v error -y -f concat -safe 0 -i "out/$n.txt" -i out/track.wav)
   x264=(-c:v libx264 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709) bt709=out_color_matrix=bt709:out_range=tv
-  small=(-vf "scale=$size:flags=area:$bt709" "${x264[@]}" -preset slow -b:v 1450k -maxrate 4M -bufsize 6M -passlogfile "out/$n")
+  small=(-vf "scale=$size:flags=area:$bt709" "${x264[@]}" -preset slow -b:v 1220k -maxrate 4M -bufsize 6M -passlogfile "out/$n")
   "${in[@]}" -vf "scale=$bt709" "${x264[@]}" -preset medium -crf 25 -c:a aac -b:a 192k -movflags +faststart "out/crip-$n.mp4"
   "${in[@]}" "${small[@]}" -pass 1 -an -f null -
   "${in[@]}" "${small[@]}" -pass 2 -c:a aac -b:a 128k -movflags +faststart "out/crip-$n-small.mp4"
