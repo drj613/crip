@@ -213,6 +213,24 @@ test "honest errors are refused but never used to lie" {
     }
 }
 
+test "skipped attacks are never tried" {
+    provide { Plot.Live } {
+        let all = assault("all", .{}) { twice() }
+        let r = assault("some", .{ skip: ["Missing", "repeat"] }) { twice() }
+        assert r.attacks > 0 && r.attacks < all.attacks
+        assert assault("again", .{ skip: ["repeat"] }) { twice() }.attacks > r.attacks
+    }
+}
+
+test "a name no call can report is pointed out" {
+    provide { Plot.Live } {
+        for r in [assault("a", .{ honest: ["Mising"] }) { twice() }, assault("b", .{ skip: ["Mising"] }) { twice() }] {
+            assert !r.survived() && r.attacks == 0
+            assert r.render().contains("no call in the untouched run can report \"Mising\"")
+        }
+    }
+}
+
 test "a target limits the attacks to matching calls, and must match something" {
     provide { Plot.Live } {
         let r = assault("aimed", .{ target: "load" }) { twice() }
@@ -228,6 +246,20 @@ priv fn twice() -> Option<str> needs { Plot } {
         let _: Option<str> = try Store.load("/a")
         Store.ping()
         .None
+    }
+}
+
+test "attacks that break the same rule are listed together, and long runs are cut to the calls near them" {
+    provide { Plot.Live } {
+        let r = assault("long", .{}) {
+            for i in 0..20u64 { let _ = Plot.order("step $i", Moves { twist: if i == 9 { ["odd", "late"] } else { [] } }) }
+            if Plot.calls().any({ c => c.hit.is_some() }) { .Some("bad step") } else { .None }
+        }
+        let text = r.render()
+        assert text.count("BROKEN") == 1
+        assert text.contains("bad step\n    ... 6 calls\n    call 7  step 6\n")
+        assert text.contains("call 16  step 15\n    ... 4 calls\n    replay with only: \"10:twist:odd\"\n")
+        assert text.contains("also broken by: \"10:twist:late\"  step 9\n")
     }
 }
 

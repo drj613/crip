@@ -59,6 +59,8 @@ priv struct PlotState {
     priv calls: Vec<Call>,
     priv max_calls: u64,
     priv truce: bool,
+    /// The last number `fresh` gave.
+    priv given: u64,
 }
 
 /// Decides each call's fate and records it. Provide `crip.Plot.Live` around every assault.
@@ -71,6 +73,8 @@ pub shareable service Plot {
     /// environment variable. Only the first call to `op` can be attacked, and later ones are given
     /// the same order.
     fn order_once(op: str, moves: Moves) -> Order
+    /// A number no earlier call in this run was given, for names that must be new.
+    fn fresh() -> u64
     /// Stops recording and attacking for the rest of the run.
     fn truce()
     /// Whether `truce` was called, or no run has begun.
@@ -84,7 +88,7 @@ pub shareable service Plot {
 
 pub layer Plot.Live: Plot {
     let state: std.sync.Shared<std.sync.Mutex<PlotState>> =
-        std.sync.Shared.new_mutex(PlotState { plan: [], calls: [], max_calls: 0, truce: true })
+        std.sync.Shared.new_mutex(PlotState { plan: [], calls: [], max_calls: 0, truce: true, given: 0 })
 
     fn begin(plan: Vec<Strike>, max_calls: u64) {
         state.with_mutex { s =>
@@ -92,6 +96,7 @@ pub layer Plot.Live: Plot {
             s.calls = []
             s.max_calls = max_calls
             s.truce = false
+            s.given = 0
         }
     }
     fn order(op: str, moves: Moves) -> Order {
@@ -109,6 +114,7 @@ pub layer Plot.Live: Plot {
             next_order(mut s, op, moves)
         }
     }
+    fn fresh() -> u64 { state.with_mutex { s => s.given += 1; s.given } }
     fn truce() { state.with_mutex { s => s.truce = true } }
     fn truced() -> bool { state.with_mutex { s => s.truce } }
     fn calls() -> Vec<Call> { state.with_mutex { s => s.calls.clone() } }

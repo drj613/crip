@@ -9,21 +9,50 @@ pub fn Report.assert_survived(r: Report) needs { std.test.Asserts } {
     if r.survived() { assert true } else { std.test.fail_msg(r.render()) }
 }
 
-/// The report as text: what broke, which attack did it, every call that run made, and how to
-/// replay it.
+/// The report as text: what broke, which attack did it, the calls around it, and how to replay it.
+/// Attacks that broke the same rule are listed together, with the calls of the first.
 pub fn Report.render(r: Report) -> str {
     let out = "crip: ${r.name}: ${count(r.calls, "call")}, ${count(r.attacks, "attack")}, ${r.findings.len()} broke it\n"
     if r.problem is .Some(p) { out.push("  ${problem_text(p)}\n") }
-    for f in r.findings {
+    let seen: Vec<str> = []
+    for i in 0..r.findings.len() {
+        let f = r.findings[i]
+        if seen.contains(f.rule) { continue }
+        seen.push(f.rule.clone())
         out.push("  BROKEN: ${f.rule}\n")
-        for i in 0..f.calls.len() {
-            out.push("    call ${i + 1}  ${f.calls[i].op}")
-            if f.calls[i].hit is .Some(hit) { out.push("  <- ${strike_text(hit)}") }
-            out.push("\n")
-        }
+        push_calls(mut out, f.calls)
         out.push("    replay with only: \"${plan_text(f.plan)}\"\n")
+        for j in i + 1..r.findings.len() {
+            let same = r.findings[j]
+            if same.rule != f.rule { continue }
+            let hits = std.text.join([c.op.clone() for c in same.calls if c.hit.is_some()], ", ")
+            out.push("    also broken by: \"${plan_text(same.plan)}\"  $hits\n")
+        }
     }
     out
+}
+
+/// Runs longer than this show only the calls near an attack.
+priv const SHORT_RUN: u64 = 16
+
+priv fn push_calls(mut out: str, calls: Vec<Call>) {
+    let hidden: u64 = 0
+    for i in 0..calls.len() {
+        if calls.len() > SHORT_RUN && !near_hit(calls, i) { hidden += 1; continue }
+        if hidden > 0 { out.push("    ... ${count(hidden, "call")}\n") }
+        hidden = 0
+        out.push("    call ${i + 1}  ${calls[i].op}")
+        if calls[i].hit is .Some(hit) { out.push("  <- ${strike_text(hit)}") }
+        out.push("\n")
+    }
+    if hidden > 0 { out.push("    ... ${count(hidden, "call")}\n") }
+}
+
+/// Whether call `i` is at most 3 before an attacked call or 6 after one.
+priv fn near_hit(calls: Vec<Call>, i: u64) -> bool {
+    let from = if i > 6 { i - 6 } else { 0 }
+    for j in from..std.num.min(i + 4, calls.len()) { if calls[j].hit.is_some() { return true } }
+    false
 }
 
 priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
@@ -42,6 +71,7 @@ priv fn problem_text(p: Problem) -> str {
         .BrokenAlready { rule } => "BROKEN WITHOUT ANY ATTACK: $rule",
         .NoCalls => "NOTHING ATTACKED: no call went through a rival. Is `YourService.Rival` in the scene's `provide`?",
         .NoTarget { text } => "NOTHING ATTACKED: no call's name contains `target`, \"$text\"",
+        .NoSuchFault { name } => "UNKNOWN NAME: no call in the untouched run can report \"$name\", which `honest` or `skip` lists. Copy names from a report, such as \"Trouble.Busy\"",
         .BadReplay { text } => "BAD REPLAY: \"$text\" isn't an attack like \"1:lie:Timeout\"",
         .Drifted { plan } => "DRIFTED: \"${plan_text(plan)}\" didn't land. The scene must make the same calls every run, so give it fresh state and no threads or real clock",
         .OutOfRuns { left } => "STOPPED EARLY: ${count(left, "attack")} left to try. Raise `max_runs` or lower `depth`",

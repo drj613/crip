@@ -9,6 +9,8 @@ pub struct Options {
     /// Errors that always tell the truth, so are never used to lie. A payment that answers
     /// `Declined` really wasn't taken; one that answers `Timeout` may have been.
     pub honest: Vec<str> = [],
+    /// Attacks that can't happen here, so are never tried: an error or twist by name, or `repeat`.
+    pub skip: Vec<str> = [],
     /// Attacks only calls whose name contains this, such as `"Fs.write"` or `"/orders.json"`, for code
     /// that makes too many calls to attack them all.
     pub target: str = "",
@@ -37,6 +39,8 @@ pub enum Problem {
     NoCalls,
     /// No call matched `Options.target`.
     NoTarget { text: str },
+    /// No call in the untouched run can report this name from `Options.honest` or `Options.skip`.
+    NoSuchFault { name: str },
     /// `Options.only` isn't an attack.
     BadReplay { text: str },
     /// Following the same plan, the run made different calls, so it depends on something else:
@@ -142,6 +146,10 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
             s.report.problem = .Some(.NoTarget { text: options.target.clone() })
             return
         }
+        if !s.replaying && unknown_name(options, calls) is .Some(name) {
+            s.report.problem = .Some(.NoSuchFault { name: name.clone() })
+            return
+        }
     } else {
         s.report.attacks += 1
     }
@@ -153,7 +161,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
     let from = if plan.is_empty() { 0 } else { plan[plan.len() - 1].at }
     for i in from..calls.len() {
         if !calls[i].op.contains(options.target) { continue }
-        for next in attacks_on(calls[i], i + 1, options.honest) {
+        for next in attacks_on(calls[i], i + 1, options) {
             let longer = plan.clone()
             longer.push(next.clone())
             s.queue.push_back(longer)
@@ -164,12 +172,28 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
 pub fn Siege.finish(move s: Siege) -> Report { s.report.clone() }
 
 /// Every way to attack `c`, the call numbered `at`.
-priv fn attacks_on(c: Call, at: u64, honest: Vec<str>) -> Vec<Strike> {
-    let out: Vec<Strike> = [Strike { at, attack: .Refuse, fault: f.clone() } for f in c.moves.refuse]
+priv fn attacks_on(c: Call, at: u64, options: Options) -> Vec<Strike> {
+    let skip = options.skip
+    let out: Vec<Strike> = [Strike { at, attack: .Refuse, fault: f.clone() } for f in c.moves.refuse if !skip.contains(f)]
     for f in c.moves.lie {
-        if !honest.contains(f) { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
+        if !options.honest.contains(f) && !skip.contains(f) { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
     }
-    for t in c.moves.twist { out.push(Strike { at, attack: .Twist, fault: t.clone() }) }
-    if c.moves.repeat { out.push(Strike { at, attack: .Repeat }) }
+    for t in c.moves.twist { if !skip.contains(t) { out.push(Strike { at, attack: .Twist, fault: t.clone() }) } }
+    if c.moves.repeat && !skip.contains("repeat") { out.push(Strike { at, attack: .Repeat }) }
     out
+}
+
+/// The first name in `honest` or `skip` that none of `calls` offers, most likely a typo.
+priv fn unknown_name(options: Options, calls: Vec<Call>) -> Option<str> {
+    for name in options.honest {
+        if !calls.any({ c => c.moves.refuse.contains(name) || c.moves.lie.contains(name) }) { return .Some(name.clone()) }
+    }
+    for name in options.skip {
+        let known = calls.any({ c =>
+            c.moves.refuse.contains(name) || c.moves.lie.contains(name) || c.moves.twist.contains(name) ||
+                (name == "repeat" && c.moves.repeat)
+        })
+        if !known { return .Some(name.clone()) }
+    }
+    .None
 }

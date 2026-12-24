@@ -119,7 +119,7 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     std.Option,
     crip.internal.os_name, crip.internal.half, crip.internal.short,
     crip.internal.rename_refusals, crip.internal.lock_refusals, crip.internal.open_refusals, crip.internal.read_order,
-    crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed,
+    crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed, crip.internal.new_seed,
 ])
 pub trait FsRival {}
 
@@ -207,7 +207,9 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
         guard(mut b, svc, "Fs", "set_times_nofollow", "path, _atime, _mtime", "path", "NotFound,Denied", ""),
         guard(mut b, svc, "Fs", "set_times_fd", "_fd, _atime, _mtime", "", "EPERM", ""),
         closing(mut b, svc, "Fs", "move fd"),
-        pass(mut b, svc, "temp_seed", "leaf"),
+        // Fakes always answer the same seed, so a leftover temporary file would block the next one. Real
+        // disks give a new name each time.
+        body("temp_seed", new_seed(mut b, svc)),
         body("native_fd", quote { std.Option.None }),
         body("allow_native_child_mutations", quote { false }),
     ]
@@ -427,10 +429,11 @@ priv fn clock_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 }
 
 /// Writes `layer {T}.Random`, a rival for `std.sys.Random`: the machine has no randomness to give. The
-/// answer is never shortened, since `bytes` promises exactly `n`.
+/// answer is never shortened, since `bytes` promises exactly `n`. Each call gets different bytes even over
+/// `std.sys.Random.Fixed`, which repeats itself, so names made from them are new as they would be for real.
 @deriver(derive_random, outputs: ["layer {T}.Random"], uses: [
     Plot, Order, std.sys.Random,
-    crip.internal.io_order, crip.internal.errno_fault,
+    crip.internal.io_order, crip.internal.errno_fault, crip.internal.new_bytes,
 ])
 pub trait RandomRival {}
 
@@ -447,7 +450,7 @@ priv fn random_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         body("bytes", quote {
             match crip.internal.io_order("Random.bytes", "", "EIO", "") {
                 crip.Order.Refuse { fault } => fail crip.internal.errno_fault("EIO", fault),
-                _ => $bytes?,
+                _ => crip.internal.new_bytes($bytes?),
             }
         }),
     ]
@@ -685,6 +688,11 @@ priv fn log_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
 }
 
 // --- Shared by every derive above
+
+priv fn new_seed(mut b: std.meta.Builder, svc: std.meta.Def) -> std.meta.Expr {
+    let seed = call(mut b, svc, "temp_seed", "leaf")
+    quote { crip.internal.new_seed($seed) }
+}
 
 priv fn body(name: str, value: std.meta.Expr) -> std.meta.ImplFn {
     std.meta.ImplFn { name: name.clone(), overflow: .Default, body: value }

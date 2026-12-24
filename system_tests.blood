@@ -617,3 +617,26 @@ test "a terminal can have no width, or not be a terminal" {
         let _ = std.os.into_raw(move fd)
     }
 }
+
+test "each temporary file gets a new name, even over a fake" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        Plot.begin([], 100)
+        let first = std.sys.Fs.temp_seed("/a")
+        assert std.sys.Fs.temp_seed("/a") != first
+        assert Plot.calls().is_empty()
+        Plot.begin([], 100)
+        assert std.sys.Fs.temp_seed("/a") == first
+    }
+}
+
+test "random bytes differ from call to call, even over a fake" {
+    provide { Plot.Live, std.sys.Random.Fixed, Foe.Random } {
+        Plot.begin([], 100)
+        let first = std.sys.Random.bytes(16)?
+        assert first.len() == 16
+        assert std.sys.Random.bytes(16)? != first
+        assert std.sys.Random.bytes(0)?.is_empty()
+        Plot.begin([], 100)
+        assert std.sys.Random.bytes(16)? == first
+    }
+}

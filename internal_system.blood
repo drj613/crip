@@ -353,3 +353,14 @@ pub fn crip.internal.log_enabled(target: str, really: bool) -> bool needs { Plot
     if Plot.order_once(label("Log.enabled", target), Moves { twist: ["flipped"] }) is .Twist { .. } { !really } else { really }
 }
 pub fn crip.internal.span_order(name: str) -> Order needs { Plot } { Plot.order(label("Log.begin_span", name), Moves { twist: ["none"] }) }
+
+/// `seed` made different from every other seed this run, as a real disk's would be.
+pub fn crip.internal.new_seed(seed: (i32, u64)) -> (i32, u64) needs { Plot } { (seed.0, seed.1 ^ Plot.fresh()) }
+
+/// `bytes`, changed so that no two calls in a run give the same ones.
+pub fn crip.internal.new_bytes(bytes: Vec<u8>) -> Vec<u8> needs { Plot } {
+    let n = Plot.fresh()
+    let out = bytes.clone()
+    for i in 0..std.num.min(out.len(), 8) { out[i] = out[i] ^ ((n >> (i * 8)) & 255).to_u8() }
+    out
+}

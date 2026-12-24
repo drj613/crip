@@ -10,9 +10,7 @@ crip: naive checkout: 1 call, 4 attacks, 2 broke it
     call 1  Payments.charge  <- lied: it worked, but reported Timeout
     call 2  Payments.charge
     replay with only: "1:lie:Timeout"
-  BROKEN: customer charged 2 times
-    call 1  Payments.charge  <- repeated: ran twice
-    replay with only: "1:repeat"
+    also broken by: "1:repeat"  Payments.charge
 ```
 
 > Early and experimental. Built and tested with Blood 0.0.21 on Linux x86-64 only.
@@ -66,6 +64,8 @@ test "checkout never charges twice" {
 - Provide the rival **after** the layer it corrupts.
 - Provide your fakes **inside** the scene, so each run starts clean.
 - Call `crip.Plot.truce()` before checking your rules, or the checks get attacked too.
+- Do the work on one thread. Calls from parallel tasks arrive in a different order each run, which is
+  reported as `DRIFTED`.
 
 `examples/checkout` is the whole thing, with a buggy checkout and a fixed one.
 
@@ -87,15 +87,19 @@ empty strings and lists, or an enum's first variant.
 |---|---|---|
 | `depth` | `1` | Calls attacked per run. `2` also attacks your recovery, such as the retry. |
 | `honest` | `[]` | Errors never used to lie. A `Declined` payment really wasn't taken; a `Timeout` may have been. |
+| `skip` | `[]` | Attacks that can't happen here: an error or twist by name, or `repeat`. |
 | `target` | `""` | Attacks only calls whose name contains this, such as `"Fs.write"` or `"/orders.json"`. For code that makes too many calls to attack them all. |
 | `only` | `""` | Replays one attack from a report. |
 | `max_runs` | `10_000` | Stops there, and fails, if attacks are left. |
 | `max_calls` | `1_000` | Traps when one run makes more calls, as an endless retry does. |
 
-To see how many calls and attacks a siege made even when it passes, print `report.render()`.
+To see how many calls and attacks a siege made even when it passes, print `report.render()`. It groups
+attacks that broke the same rule, and in long runs shows only the calls around each attack. Each
+finding's `calls` has them all.
 
 `assert_survived` also fails when nothing was attacked, when a rule was broken before any attack,
-when attacks were left untried, and when a scene made different calls from one run to the next.
+when attacks were left untried, when `honest` or `skip` names something no call can report, and when a
+scene made different calls from one run to the next.
 
 ## If your code crashes
 
@@ -147,6 +151,10 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 | `LogRival` | Logging is on when it was off, or the reverse (`flipped`). A span isn't recorded (`none`). |
 
 - **Use fakes only.** A lie about a real delete really deletes.
+- A bundle such as `std.sys.Host` can't share a `provide` with a layer that replaces part of it. Provide
+  the bundle first, then the fakes and rivals in a second `provide` inside it.
+- `MemFs` and `Random.Fixed` repeat the same temporary names and bytes. Under `FsRival` and `RandomRival`
+  each call gets new ones, as it would for real.
 - Errors are named by cause: `NotFound`, `ENOSPC`, `ECONNRESET`.
 - Each call is attacked only in ways the real service allows. A program that ran is never `NotFound`,
   `Fs.read_at` is never short, and closing is never refused.
