@@ -1,4 +1,4 @@
-import { T, B } from './timeline.js';
+import { T, B, FOUND } from './timeline.js';
 // Type and labels, drawn crisp over the dithered 3D. Sizes are chosen per shape so both read on a phone.
 export const FONTS = `
 @font-face{font-family:Anton;src:url(node_modules/@fontsource/anton/files/anton-latin-400-normal.woff2)}
@@ -98,13 +98,18 @@ export function createType(g, W, H) {
       const px = tall ? 35 : 46, lh = px * 1.62; let y = b + h * 1.5 + lh * 1.9, at = t0 + .8; const row = (parts, dx = 0) => { typed(parts, L.x + dx, y, px, t, at, 120); y += lh; at += .16; };
       if (tall) { row([['crip: naive checkout:', GREY]]); row([['1 call, 5 attacks, 2 broke it', GREY]]); } else row([['crip: naive checkout: 1 call, 5 attacks, 2 broke it', GREY]]);
       y += lh * .4; row([['call 1  Payments.charge', BONE]]); row([['<- lied: it worked, but reported Timeout', PALE]], wide('  ', px)); row([['call 2  Payments.charge', BONE]]); y += lh * .4; row([['replay with only: ', GREY], ['"1:lie:Timeout"', PALE]]);
-    } else if (t < T.end) {
+    } else if (t < T.found) {
       scrim(1); const px = 44, x = L.x, y = tall ? 1270 : 400, cw = wide('m', px), k = t >= T.key;
       typed([['the fix: send a key.', GREY]], x, y - px * 2.0, L.line, t, T.fix + .1, 40);
       if (k) { g.fillStyle = 'rgba(220,31,58,.16)'; g.fillRect(x - 20, y - px * 1.05, cw * 34 + 40, px * 1.5); typed([['let ', RED], ['key', BONE], [' = ', GREY], ['"charge:$order"', GOLD]], x, y, px, t, T.key, 90); }
       const y2 = y + px * 1.6; typed([['Payments.charge', BONE], ['(', GREY], ['order, cents, ', BONE], ...(k ? [] : [['""', GOLD], [')', GREY]])], x, y2, px, t, T.fix + .4, 60);
       if (k) { const u = t - T.key, at = x + cw * 30; torn(g, at - cw * .18, y2 - px * .95, cw * 3.36, px * 1.3, RED, 5 + (u < .4 ? Math.floor(u * 12) * 13 : 0), .8); mono(px); g.fillStyle = INK; g.fillText('key', at, y2); g.fillStyle = GREY; g.fillText(')', at + cw * 3.3, y2); }
       if (t < T.zero) typed([['same 5 attacks.', PALE]], x, y2 + L.gap * 1.6, L.line, t, T.bounces[0] - .1, 40); else word('0 BROKE IT', t, T.zero, RED, x, y2 + L.gap * .75, tall ? 200 : 210, tall ? 912 : 760);
+    } else if (t < T.end) {
+      scrim(1); const n = Math.max(2, Math.min(FOUND.bugs, 1 + Math.floor((t - T.found) / T.tally * FOUND.bugs))), size = tall ? 160 : 216, cap = tall ? 62 : 82, y0 = tall ? 1150 : 196, px = L.line;
+      typed([['so far, crip has found', GREY]], L.x, y0, px, t, T.found - .2, 60); let y = word(`${n} BUGS`, t, T.found, BLUE, L.x, y0 + (tall ? 28 : 36), size);
+      typed([[`reported in ${FOUND.projects} projects.`, BONE]], L.x, y + cap, px, t, T.found + T.tally + .2, 40);
+      y = word(`${FOUND.fixed} FIXED`, t, T.mended, RED, L.x, y + cap + (tall ? 34 : 62), size); typed([[`${FOUND.bugs - FOUND.fixed} still open.`, PALE]], L.x, y + cap, px, t, T.mended + .9, 40);
     } else {
       const mid = (parts, y, px, t0, rate) => typed(parts, (W - wide(parts.map((p) => p[0]).join(''), px)) / 2, y, px, t, t0, rate), y = tall ? 1210 : 765;
       const s = g.createLinearGradient(0, y - 220, 0, y + 60); s.addColorStop(0, 'rgba(8,6,6,0)'); s.addColorStop(1, `rgba(8,6,6,${.8 * ramp(t, T.formed - .3, T.formed)})`); g.fillStyle = s; g.fillRect(0, y - 220, W, H);

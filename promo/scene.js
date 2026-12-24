@@ -1,7 +1,7 @@
 // The bloodstream. Everything is a pure function of time `t`, so any frame can be rendered alone.
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { T, B } from './timeline.js';
+import { B, T, FOUND } from './timeline.js';
 
 export const RED = '#DC1F3A', BLUE = '#2F6BFF', BONE = '#E3E1DD', INK = '#0A0A0A';
 
@@ -205,7 +205,9 @@ export function createScene(renderer, W, H, letters) {
   const blueMat = material('#0f3cf0', '#3d8bff', { defines: { INST: 1, RIVAL: 1 }, gloss: 1 });
   const cells = new Pool(scene, cellGeometry(48, 20), redMat, 260);
   const big = new Pool(scene, rivalGeometry(44, 30, 2), blueMat, 14), mid = new Pool(scene, rivalGeometry(20, 26), blueMat, 40), low = new Pool(scene, rivalLow(22), blueMat, 700);
+  const heroSmall = cellGeometry(72, 28);
   const heroes = [0, 1].map(() => { const m = new THREE.Mesh(cellGeometry(200, 72), heroMat()); scene.add(m); return m; });
+  const patients = Array.from({ length: FOUND.bugs }, () => { const m = new THREE.Mesh(heroSmall, heroMat()); m.visible = false; scene.add(m); return m; });
   const reds = [redMat, heroes[0].material, heroes[1].material];
 
   const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), E = new THREE.Euler(), S = new THREE.Vector3();
@@ -380,6 +382,25 @@ export function createScene(renderer, W, H, letters) {
     st.shake += .045 * glow; st.flash = [.05 * glow + .10 * kick(t, T.zero, 5), .03 * glow, .03 * glow]; pin('a', 0, V(.74, .20, -.42));
   }
 
+  // One cell for every bug crip has found, each with its rival. The fixed ones throw theirs off; the open ones are still held.
+  const healed = patients.map((_, i) => i).sort((a, b) => rnd(a + 77) - rnd(b + 77)).slice(0, FOUND.fixed);
+  function found(t, F) {
+    const C = tall ? V(0, 1.98, 0) : V(3.0, .05, 0), D = tall ? .99 : 1.16, R = tall ? .335 : .40, cols = 5, rows = Math.ceil(FOUND.bugs / cols);
+    look(-.12 * (t - T.found) * .5, Math.sin(t * .6) * .05, 0); st.lit = [.34, .7, 1.15]; stream(F, { n: 170, clear: C, r: 3.2, keep: (i, z) => z < -5, speed: 1.6 });
+    let glow = 0;
+    patients.forEach((m, i) => {
+      const t0 = T.found + i / FOUND.bugs * T.tally, k = outC(ramp(t, t0 - .30, t0 + .06)); if (k <= 0) return;
+      const j = healed.indexOf(i), tr = j < 0 ? 1e9 : T.mended + j * .055, u = t - tr, u0 = Math.max(0, u), g = [V(.55, .22, 1.02), V(-.50, .22, 1.04), V(.10, .24, 1.14)][i % 3];
+      const p = V(((i % cols) - (cols - 1) / 2) * D + (rnd(i + 3) - .5) * .14, ((rows - 1) / 2 - Math.floor(i / cols)) * D * .98 + (rnd(i + 9) - .5) * .14 + .035 * Math.sin(t * 1.7 + i * 1.9), 0).add(C); p.z -= (1 - k) * 9;
+      const hold = 1 - cl(u0 / .10), pop = 1 + .22 * (u > 0 ? Math.exp(-u * 7) * Math.cos(u * 18) : 0) + .16 * kick(t, t0, 9), mu = m.material.uniforms;
+      m.visible = true; m.position.copy(p); m.rotation.set(TILT[0] + .10 + p.y / 9 + (rnd(i + 1) - .5) * .4, TILT[1] + (rnd(i + 2) - .5) * .5 + Math.sin(t * .8 + i) * .08, TILT[2] + (rnd(i + 4) - .5) * .7); m.scale.setScalar(R * k * pop); m.updateMatrixWorld();
+      const q = .42 * hold * Math.max(0, spring(t - t0, 2.4, 6)) * (1 + .12 * Math.sin(t * 7 + i * 2.3)); mu.uHits.value[0].set(g.x, g.y, g.z, q > 0 ? q : 0);
+      const lit = u > 0 ? sm(ramp(u, 0, .16)) : 0; mu.uArmor.value = lit * (.85 + 1.5 * Math.exp(-u0 * 5)); mu.uLit.value = j < 0 && t > T.mended ? mix(1.1, .72, ramp(t, T.mended, T.mended + .4)) : 1.1; mu.uT.value = t + i * 3; if (u > 0) glow += Math.exp(-u * 8);
+      const w = m.localToWorld(g.clone().multiplyScalar(1.12)), out = w.clone().sub(p).setZ(0).normalize(), away = V(out.x + (rnd(i + 6) - .5) * 1.2, out.y + (rnd(i + 7) - .5) * 1.2, -1.1).normalize();
+      if (u0 < 1.4) rival(w.addScaledVector(away, 9 * outC(cl(u0 / 1.5)) + u0 * 2), R * .60 * k * (1 + .06 * Math.sin(t * 9 + i)), t * .8 + (1 - k) * 4 + u0 * 14, rnd(i + 12));
+    });
+    st.shake += .03 * kick(t, T.found, 6) + .05 * kick(t, T.mended, 7); st.flash = [.012 * glow, .006 * glow, .006 * glow];
+  }
   function end(t, F) {
     look(0, 0, 0); st.lit = [.42, .8, 1.25]; stream(F, { n: 170, clear: V(0, tall ? 1.4 : .6, 0), r: 4.6, speed: 1.8 });
     const w = tall ? 4.9 : 5.7, cy = tall ? 1.95 : 1.15, k0 = T.end - .1;
@@ -429,13 +450,13 @@ export function createScene(renderer, W, H, letters) {
   return {
     pins: () => st.pins,
     render(t) {
-      Object.assign(st, { sat: 1, dim: 1, glitch: 0, flash: [0, 0, 0], lit: [1, 1, 1], pins: {}, shake: 0 }); heroes.forEach((m) => { m.visible = false; });
+      Object.assign(st, { sat: 1, dim: 1, glitch: 0, flash: [0, 0, 0], lit: [1, 1, 1], pins: {}, shake: 0 }); heroes.forEach((m) => { m.visible = false; }); patients.forEach((m) => { m.visible = false; });
       let s = t; // scene time: frozen under the report, then run backwards
       if (t >= T.report && t < T.fix) s = T.report - 1e-3;
       else if (t >= T.fix && t < T.rewound) s = mix(T.report, T.ok - B, sm(ramp(t, T.fix, T.rewound)));
       const F = pumped(s), f = s / B - Math.floor(s / B);
       if (t < T.spawn) drift(s, F); else if (t < T.refuse) spawn(s, F); else if (t < T.repeat) refuse(s, F); else if (t < T.outage) repeat(s, F); else if (t < T.crash) outage(s, F);
-      else if (t < T.cut) crash(s); else if (t < T.lie) cut(s, F); else if (t < T.fix) lie(s, F, .25 * outC(ramp(t, T.report, T.fix))); else if (t < T.rewound) lie(s, F); else if (t < T.end) fixed(s, F); else end(s, F);
+      else if (t < T.cut) crash(s); else if (t < T.lie) cut(s, F); else if (t < T.fix) lie(s, F, .25 * outC(ramp(t, T.report, T.fix))); else if (t < T.rewound) lie(s, F); else if (t < T.found) fixed(s, F); else if (t < T.end) found(s, F); else end(s, F);
       if (t >= T.report && t < T.fix) { st.dim = mix(1, .13, outC(ramp(t, T.report, T.report + .3))); st.sat = .75; const k = kick(t, T.report, 9); st.flash = [.3 * k, .28 * k, .26 * k]; st.shake = .1 * k; }
       if (t >= T.fix && t < T.rewound) { st.glitch = .5 * Math.sin(ramp(t, T.fix, T.rewound) * Math.PI); st.sat = .6; st.dim = .8; st.shake = 0; st.flash = [0, 0, 0]; }
       const still = (t >= T.freeze && t < T.cut) || (t >= T.report && t < T.fix), thump = still ? 0 : Math.exp(-f * 5);
