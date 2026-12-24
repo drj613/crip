@@ -1,0 +1,16 @@
+/// Apart from crip's own tests because catching a trap needs `ffi`, and crip itself asks for no permissions.
+namespace limits
+
+test "code that never stops calling traps, before the truce and after it" {
+    provide { std.test.TrapChild, crip.Plot.Live } {
+        std.test.expect_trap(|| {
+            crip.Plot.begin([], 10)
+            for _ in 0..11u64 { let _ = crip.Plot.order("A.b", crip.Moves {}) }
+        })
+        std.test.expect_trap(|| {
+            crip.Plot.begin([], 10)
+            crip.Plot.truce()
+            for _ in 0..100_001u64 { let _ = crip.Plot.order("A.b", crip.Moves {}) }
+        })
+    }
+}

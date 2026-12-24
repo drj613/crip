@@ -86,6 +86,7 @@ priv fn problem_text(p: Problem) -> str {
     match p {
         .BrokenAlready { rule } => "BROKEN WITHOUT ANY ATTACK: $rule",
         .NoCalls => "NOTHING ATTACKED: no call went through a rival. Is `YourService.Rival` in the scene's `provide`?",
+        .NothingToAttack { calls } => "NOTHING ATTACKED: the run made ${count(calls, "call")}, but none of them can be attacked with these options. Check `skip`, `target` and `depth`",
         .NoTarget { text } => "NOTHING ATTACKED: no call's name contains `target`, \"$text\"",
         .NoSuchFault { name } => "UNKNOWN NAME: no call in the untouched run can report \"$name\", which `honest` or `skip` lists. Copy names from a report, such as \"Trouble.Busy\"",
         .BadReplay { text } => "BAD REPLAY: \"$text\" isn't an attack like \"1:lie:Timeout\"",

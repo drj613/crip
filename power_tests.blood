@@ -229,3 +229,105 @@ test "a cut that no longer fits the code, or isn't one, is pointed out" {
         assert r.render().contains("NOT REPLAYED: \"1:cut:lost\" didn't happen: call 1 is Fs.read")
     }
 }
+
+test "a folder removed but not flushed can come back" {
+    provide { Plot.Live } {
+        for flush in [false, true] {
+            let r = crip.assault("remove a folder", .{ skip: ["refuse", "lie", "crash"] }) {
+                provide { std.sim.SimDisk, std.sys.SimFs } {
+                    std.sys.Fs.make_dir_all("/d/job") ?? ()
+                    provide { Disk.Fs } {
+                        std.sys.Fs.remove("/d/job") ?? ()
+                        if flush { flush_folder() ?? () }
+                    }
+                    crip.power_cut()
+                    Plot.truce()
+                    if std.sys.Fs.exists("/d/job") ?? false { .Some("the job is back") } else { .None }
+                }
+            }
+            if flush { r.assert_survived() } else {
+                assert verdict(r) == [("2:cut:lost", "the job is back")]
+                assert r.render().contains("call 2  power cut  <- /d/job is back")
+            }
+        }
+    }
+}
+
+test "replaying a cut that no longer does anything says so" {
+    provide { Plot.Live } {
+        let cases: Vec<(str, bool, bool)> = [
+            ("5:cut:lost", false, true), ("5:cut:lose3", false, true), ("5:cut:tear3@1", false, true),
+            ("5:cut:zero3", false, true), ("5:cut:keep2", false, true),
+            // Nothing is left to lose, or there is no such file, or not that much of it.
+            ("5:cut:lost", true, false), ("5:cut:lose3", true, false), ("5:cut:lose9", false, false),
+            ("5:cut:keep9", false, false), ("5:cut:tear3@99", false, false), ("5:cut:tear2@1", false, false),
+            ("5:cut:zero2", false, false), ("5:cut:gap3@9", false, false),
+        ]
+        for (only, flush, fits) in cases {
+            let r = crip.assault("replayed", .{ only: only.clone() }) {
+                provide { std.sim.SimDisk, std.sys.SimFs } {
+                    std.sys.Fs.make_dir_all("/d") ?? ()
+                    std.sys.Fs.write("/d/a", std.bytes.of_str("old!")) ?? ()
+                    provide { Disk.Fs } {
+                        let _: Option<()> = try put("/d/a", .Append, "new!", flush)
+                        if !flush { let _ = text_of("/d/a") }
+                    }
+                    crip.power_cut()
+                    Plot.truce()
+                    .None
+                }
+            }
+            assert (only.clone(), r.survived()) == (only.clone(), fits)
+            assert fits || r.render().contains("NOT REPLAYED: \"$only\" didn't happen")
+        }
+    }
+}
+
+test "after any attack but a crash, a cut that breaks a rule alone isn't tried again" {
+    provide { Plot.Live } {
+        let r = crip.assault("two mistakes", .{}) {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                std.sys.Fs.write("/d/a", std.bytes.of_str("old!")) ?? ()
+                provide { Disk.Fs } { let _: Option<()> = try put("/d/a", .Truncate, "new!", false) }
+                crip.power_cut()
+                Plot.truce()
+                save_rule(false)
+            }
+        }
+        assert r.findings.any({ f => plan_text(f.plan) == "4:cut:tear3@1" })
+        assert !r.findings.any({ f => f.plan.len() == 2 })
+        // Dying during the save breaks nothing here until the power goes out too, so those cuts are still tried.
+        let unflushed = crip.assault("not flushed", .{}) {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                put("/d/a", .Truncate, "old!", true) ?? ()
+                flush_folder() ?? ()
+                provide { Disk.Fs } { let _: Option<()> = try save(.FileNotFlushed) }
+                crip.power_cut()
+                Plot.truce()
+                save_rule(false)
+            }
+        }
+        let after = [f.plan[0].attack for f in unflushed.findings if f.plan.len() == 2]
+        assert unflushed.findings.any({ f => f.plan.len() == 1 && f.plan[0].attack is .Cut })
+        assert !after.is_empty() && after.all({ a => a is .Crash })
+    }
+}
+
+test "a file moved into place isn't taken for a folder that could come back" {
+    provide { Plot.Live } {
+        let r = crip.assault("saved right", .{ skip: ["refuse", "lie", "crash"] }) {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                put("/d/a", .Truncate, "old!", true) ?? ()
+                flush_folder() ?? ()
+                provide { Disk.Fs } { let _: Option<()> = try save(.Right) }
+                crip.power_cut()
+                .None
+            }
+        }
+        // Everything was flushed, so not even a power cut has anything to do.
+        assert r.problem is .Some(.NothingToAttack { .. })
+    }
+}

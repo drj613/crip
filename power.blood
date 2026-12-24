@@ -19,6 +19,10 @@ priv const ZERO: str = "zero"
 /// Keep the rest, and all of this file but the first part that changed.
 priv const GAP: str = "gap"
 
+/// The report's words for a cut that did nothing, and for one that names what this disk doesn't have.
+priv const NOTHING_LOST: str = "nothing was lost"
+priv const UNFIT: str = "this disk has nothing by that number to lose"
+
 /// The disk writes this many bytes at once.
 priv const SECTOR: u64 = 512
 
@@ -31,28 +35,35 @@ pub fn power_cut() needs { Plot, std.sim.Disk } {
     // Write-order barriers make the first choice mean something else.
     let barriers = (try std.sim.Disk.run(.OrderedVolatile)) is .Ok(.Flag { yes }) && yes
     assert !barriers
+    let removed = took_away(Plot.past(["Fs."]))
     let cut = Plot.cut()
     let was = tree()
     let flushed = dump()
     let t = std.Tape.replaying_strict(choices(cut, room(was)))
     std.sim.Disk.crash_from(mut t)
     let now = tree()
-    Plot.note(lost_text(was, flushed, now), others(cut, was, flushed, now, t.used_draws().len()))
+    let asked = t.used_draws().len()
+    let fits = t.bad is .None && match cut_parts(cut) {
+        .Some((kind, slot, extra)) => slot + (if kind == GAP { extra } else { 0 }) < asked,
+        .None => true,
+    }
+    Plot.note(if fits { lost_text(was, flushed, now) } else { UNFIT.clone() }, others(cut, was, flushed, now, asked, removed))
 }
 
 /// Everything on the disk, by path. A link holds `-> ` and its target.
 priv struct Tree {
     priv files: Map<str, Vec<u8>>,
     priv links: u64,
-    priv dirs: u64,
+    /// In the order they were found.
+    priv dirs: Vec<str>,
 }
 
 /// What a program would find on the disk now, flushed or not.
 priv fn tree() -> Tree needs { std.sim.Disk } {
-    let out = Tree { files: Map.new(), links: 0, dirs: 0 }
+    let out = Tree { files: Map.new(), links: 0, dirs: [] }
     let left: Vec<str> = ["/", "."]
     while (try left.pop()) is .Ok(dir) {
-        out.dirs += 1
+        out.dirs.push(dir.clone())
         let .Ok(.Entries { entries }) = try std.sim.Disk.run(.List { path: dir.clone() }) else { continue }
         for e in entries {
             let path = match dir { "/" => "/${e.name}", "." => e.name.clone(), _ => "$dir/${e.name}" }
@@ -83,7 +94,7 @@ priv fn dump() -> Map<str, Vec<u8>> needs { std.sim.Disk } {
 /// More choices than the disk can ask for: one for each folder, and for each file one, two more when it is
 /// torn, and one for each sector.
 priv fn room(was: Tree) -> u64 {
-    let n = was.dirs + 8
+    let n = was.dirs.len() + 8
     for bytes in was.files.values_view() { n += 4 + bytes.len() / SECTOR }
     n
 }
@@ -119,25 +130,46 @@ priv fn choices(cut: str, n: u64) -> Vec<u64> {
 }
 
 /// The cuts to try next if `cut`, which made `asked` choices, broke nothing.
-priv fn others(cut: str, was: Tree, flushed: Map<str, Vec<u8>>, now: Tree, asked: u64) -> Vec<str> {
+priv fn others(cut: str, was: Tree, flushed: Map<str, Vec<u8>>, now: Tree, asked: u64, removed: bool) -> Vec<str> {
     if cut.is_empty() {
         // The dump has no links, so with any about there may be something to lose.
-        if was.links == 0 && differing(was.files, flushed).is_empty() { return [] }
+        if was.links == 0 && differing(was.files, flushed).is_empty() {
+            // Nor does it have folders, which are only ever lost by coming back.
+            return if removed { [LOSE_ALL.clone()] } else { [] }
+        }
         let out = ["$LOSE$i" for i in 0..asked if !idle(i, was, flushed)]
         out.push(LOSE_ALL.clone())
         return out
     }
     let lost = differing(was.files, now.files)
-    if lost.is_empty() { return [] }
+    if lost.is_empty() && came_back(was, now).is_empty() { return [] }
     if cut == LOSE_ALL { return ["$KEEP$i" for i in 0..asked if !idle(i, was, flushed)] }
     let .Some((kind, slot, _)) = cut_parts(cut) else { return [] }
     // The disk asks about every folder first.
-    if kind != LOSE || slot < was.dirs { return [] }
+    if kind != LOSE || slot < was.dirs.len() { return [] }
     for path in lost {
         if was.files.get_cloned(path) is .Some(new) && now.files.get_cloned(path) is .Some(old) { return parts_of(slot, old, new) }
     }
     []
 }
+
+/// Whether the program took something away since it last started that may have been a folder. What it ever
+/// opened, wrote, read or copied to by the same name, or tried to, was a file.
+priv fn took_away(past: Vec<Call>) -> bool {
+    let files = [path_in(c.op) for c in past if ["Fs.open", "Fs.write", "Fs.read", "Fs.copy_file"].any({ op => c.op.starts_with(op) })]
+    let taken = false
+    for c in past {
+        if restarts(c) { taken = false }
+        let ran = !c.down && !(c.hit is .Some(p) && p.attack is .Refuse)
+        if ran && ["Fs.remove", "Fs.rename", "Fs.exchange"].any({ op => c.op.starts_with(op) }) && !files.contains(path_in(c.op)) { taken = true }
+    }
+    taken
+}
+/// `/a` out of `Fs.open(/a)`.
+priv fn path_in(op: str) -> str { std.text.join(op.split("(")[1..].to_vec(), "(") }
+
+/// The folders in `now` that weren't there in `was`.
+priv fn came_back(was: Tree, now: Tree) -> Vec<str> { [d.clone() for d in now.dirs if !was.dirs.contains(d)] }
 
 /// Whether choice `i` is about the names in `/` or `.`, which come first, and none of them changed.
 priv fn idle(i: u64, was: Tree, flushed: Map<str, Vec<u8>>) -> bool {
@@ -180,9 +212,12 @@ priv fn differing(a: Map<str, Vec<u8>>, b: Map<str, Vec<u8>>) -> Vec<str> {
 /// The report's words for a cut.
 priv fn lost_text(was: Tree, flushed: Map<str, Vec<u8>>, now: Tree) -> str {
     let lost = differing(was.files, now.files)
-    if lost.is_empty() { return "nothing was lost" }
+    let back = came_back(was, now)
+    if lost.is_empty() && back.is_empty() { return NOTHING_LOST.clone() }
     let shown = [fate(p, was.files.get_cloned(p), flushed.get_cloned(p), now.files.get_cloned(p)) for p in lost[0..std.num.min(lost.len(), LOST_SHOWN)]]
     if lost.len() > LOST_SHOWN { shown.push("and ${count(lost.len() - LOST_SHOWN, "more file")}") }
+    for d in back[0..std.num.min(back.len(), LOST_SHOWN)] { shown.push("$d is back") }
+    if back.len() > LOST_SHOWN { shown.push("and ${count(back.len() - LOST_SHOWN, "more folder")}") }
     std.text.join(shown, ", ")
 }
 priv const LOST_SHOWN: u64 = 4

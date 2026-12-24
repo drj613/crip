@@ -152,6 +152,9 @@ pub shareable service Plot {
     fn truced() -> bool
     /// Every call since `begin`, in order.
     fn calls() -> Vec<Call>
+    /// The calls that say what an earlier attack still holds up: every attacked call, every restart, and
+    /// every call whose name starts with one of `also`. Cheaper than `calls`, and leaves out the `moves`.
+    fn past(also: Vec<str>) -> Vec<Call>
     /// The attack under way, as `Options.only` takes it, or `no attack`. A trap ends the whole
     /// test, so `dbg(crip.Plot.plan())` as a scene's first line shows which attack caused it.
     fn plan() -> str
@@ -229,6 +232,17 @@ pub layer Plot.Live: Plot {
     fn truce() { state.with_mutex { s => s.truce = true } }
     fn truced() -> bool { state.with_mutex { s => s.truce } }
     fn calls() -> Vec<Call> { state.with_mutex { s => s.calls.clone() } }
+    fn past(also: Vec<str>) -> Vec<Call> {
+        state.with_mutex { s =>
+            let out: Vec<Call> = []
+            for c in s.calls {
+                if c.hit.is_some() || restarts(c) || also.any({ a => c.op.starts_with(a) }) {
+                    out.push(Call { op: c.op.clone(), moves: Moves {}, hit: c.hit.clone(), down: c.down, note: c.note.clone() })
+                }
+            }
+            out
+        }
+    }
     fn plan() -> str {
         state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }
     }

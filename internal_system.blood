@@ -14,15 +14,15 @@ pub fn crip.internal.io_order(op: str, what: str, refuse: str, lie: str) -> Orde
 
 priv fn label(op: str, what: str) -> str { if what.is_empty() { op.clone() } else { "$op($what)" } }
 
-/// The last attack to hit `op` since `until` was last called, or `""`. Some answers bind later
-/// ones: a closed pipe doesn't reopen.
+/// The last attack to hit `op` since the program last started or `until` was last called, or `""`. Some
+/// answers bind later ones: a closed pipe doesn't reopen.
 priv fn standing(op: str, until: str) -> str needs { Plot } {
     if Plot.truced() { return "" }
-    let calls = Plot.calls()
+    let calls = Plot.past(names(until))
     let i = calls.len()
     while i > 0 {
         i = i - 1
-        if calls[i].op == until { return "" }
+        if restarts(calls[i]) || calls[i].op == until { return "" }
         if calls[i].op == op && calls[i].hit is .Some(p) { return p.fault.clone() }
     }
     ""
@@ -30,7 +30,8 @@ priv fn standing(op: str, until: str) -> str needs { Plot } {
 
 pub fn crip.internal.len(bytes: [u8]) -> u64 { bytes.len() }
 /// Asks about a write of a whole buffer, which can fail or be cut off with half of it done.
-pub fn crip.internal.torn_order(op: str, fault: str) -> Order needs { Plot } {
+pub fn crip.internal.torn_order(op: str, len: u64, fault: str) -> Order needs { Plot } {
+    if len == 0 { return Plot.order(op, Moves {}) }
     Plot.order(op, Moves { refuse: [fault.clone()], lie: [fault.clone()], half: fault.clone() })
 }
 /// How much of a write lands before it fails partway.
@@ -103,8 +104,13 @@ pub fn crip.internal.env_raw(twist: u64) -> Option<std.bytes.Bytes> {
 /// Lists the variables as `var` has been answering them.
 pub fn crip.internal.env_entries(entries: Vec<std.sys.EnvEntryBytes>) -> Vec<std.sys.EnvEntryBytes> needs { Plot } {
     let out: Vec<std.sys.EnvEntryBytes> = []
+    // Variables outlive a restart.
+    let hits = if Plot.truced() { [] } else { Plot.past([]) }
     for e in entries {
-        match standing(env_label(e.key.clone().into_str_lossy()), "") {
+        let op = env_label(e.key.clone().into_str_lossy())
+        let answer = ""
+        for c in hits { if c.op == op && c.hit is .Some(p) { answer = p.fault.clone() } }
+        match answer {
             "unset" => {},
             "empty" => out.push(std.sys.EnvEntryBytes { key: e.key.clone(), value: std.bytes.Bytes.new() }),
             _ => out.push(e.clone()),
@@ -176,7 +182,7 @@ pub fn crip.internal.sync_fault(fault: u64) -> std.sys.IoError { crip.internal.i
 pub fn crip.internal.nothing_to_flush(fd: std.os.Fd) -> bool needs { Plot } {
     if Plot.truced() { return false }
     let op = sync_label(fd)
-    let calls = Plot.calls()
+    let calls = Plot.past(["Fs.write", "Fs.open"])
     let i = calls.len()
     while i > 0 {
         i = i - 1
@@ -199,8 +205,15 @@ pub fn crip.internal.lock_refusals(how: std.os.FlockMode) -> str {
     }
 }
 
+/// Whether `path` can go through a folder that has to be there: anything after the last one found is fine
+/// to be missing, but not before a step back up.
+pub fn crip.internal.resolve_refusals(path: str) -> str {
+    if path.is_empty() || path.split("/").contains("..") { "NotFound,Denied" } else { "Denied" }
+}
+
 /// A read of an open file, which may answer with less than there is.
-pub fn crip.internal.read_order(op: str) -> Order needs { Plot } {
+pub fn crip.internal.read_order(op: str, max: u64) -> Order needs { Plot } {
+    if max == 0 { return Plot.order(op, Moves {}) }
     Plot.order(op, Moves { refuse: ["EIO"], twist: ["short"] })
 }
 
@@ -221,10 +234,11 @@ priv fn socket_no(fd: std.os.Fd) -> str { "${fd.borrow().raw_fd()}" }
 priv fn hung_up(fd: std.os.Fd) -> bool needs { Plot } {
     if Plot.truced() { return false }
     let n = socket_no(fd)
-    let calls = Plot.calls()
+    let calls = Plot.past(["Net.close($n)"])
     let i = calls.len()
     while i > 0 {
         i = i - 1
+        if restarts(calls[i]) { return false }
         if !(calls[i].op.starts_with("Net.") && calls[i].op.ends_with("($n)")) { continue }
         if calls[i].op == "Net.close($n)" { return false }
         if calls[i].hit is .Some(p) && (p.fault == "ECONNRESET" || p.fault == "closed") { return true }
@@ -234,6 +248,21 @@ priv fn hung_up(fd: std.os.Fd) -> bool needs { Plot } {
 
 pub fn crip.internal.net_order(op: str, fd: std.os.Fd, refuse: str, lie: str) -> Order needs { Plot } {
     crip.internal.io_order(op, socket_no(fd), refuse, lie)
+}
+
+/// Remembers which way `fd` was switched, for [[crip.internal.accept_refusals]]. Not open to attack.
+pub fn crip.internal.net_mode(fd: std.os.Fd, on: bool) needs { Plot } {
+    let _ = Plot.order(label(if on { "Net.set_nonblocking" } else { "Net.set_blocking" }, socket_no(fd)), Moves {})
+}
+/// Only a listener that was told not to wait can answer that nobody is there, however the accepted
+/// connection is to behave.
+pub fn crip.internal.accept_refusals(fd: std.os.Fd) -> str needs { Plot } {
+    let n = socket_no(fd)
+    let on = "Net.set_nonblocking($n)"
+    let modes: Vec<str> = [on.clone(), "Net.set_blocking($n)", "Net.close($n)"]
+    let last = ""
+    if !Plot.truced() { for c in Plot.past(modes) { if modes.contains(c.op) { last = c.op.clone() } } }
+    if last == on { "WouldBlock,ECONNABORTED,EMFILE" } else { "ECONNABORTED,EMFILE" }
 }
 
 /// `"BrokenPipe,ECONNRESET"`, and always `BrokenPipe` once the connection is gone.
@@ -280,14 +309,16 @@ pub fn crip.internal.no_addrs() -> Vec<std.sys.Ipv4Addr> { [] }
 // --- Stdio
 
 /// Input that ended stays ended.
-pub fn crip.internal.stdin_order(op: str) -> Order needs { Plot } {
-    let ended = standing("Stdio.read_in", RESTART) == "closed" || standing("Stdio.read_in_max", RESTART) == "closed"
+pub fn crip.internal.stdin_order(op: str, max: u64) -> Order needs { Plot } {
+    if max == 0 { return Plot.order(op, Moves {}) }
+    let ended = standing("Stdio.read_in", "") == "closed" || standing("Stdio.read_in_max", "") == "closed"
     if ended { let _ = Plot.order(op, Moves {}); return .Twist { twist: 1 } }
     Plot.order(op, Moves { refuse: ["EIO"], twist: ["short", "closed"] })
 }
 /// `"BrokenPipe,ENOSPC"`, and always `BrokenPipe` once whatever was reading is gone.
-pub fn crip.internal.stdout_order(op: str) -> Order needs { Plot } {
-    if standing(op, RESTART) == "BrokenPipe" { let _ = Plot.order(op, Moves {}); return .Refuse { fault: 0 } }
+pub fn crip.internal.stdout_order(op: str, len: u64) -> Order needs { Plot } {
+    if len == 0 { return Plot.order(op, Moves {}) }
+    if standing(op, "") == "BrokenPipe" { let _ = Plot.order(op, Moves {}); return .Refuse { fault: 0 } }
     Plot.order(op, Moves { refuse: ["BrokenPipe", "ENOSPC"], lie: ["ENOSPC"], half: "ENOSPC" })
 }
 pub fn crip.internal.is_tty(fd: i32, really: bool) -> bool needs { Plot } {
@@ -303,7 +334,7 @@ priv const HOUR_NS: u64 = 3_600_000_000_000
 
 priv fn lost_ns() -> u64 needs { Plot } {
     let sum = 0
-    for c in Plot.calls() {
+    for c in Plot.past([]) {
         if c.hit is .Some(p) && (p.fault == "pause" || p.fault == "oversleep") { sum = sum + HOUR_NS }
     }
     sum
@@ -315,7 +346,7 @@ pub fn crip.internal.clock_now(really: u64) -> u64 needs { Plot } {
 pub fn crip.internal.clock_wall(really: std.time.Timestamp) -> std.time.Timestamp needs { Plot } {
     let _ = Plot.order("Clock.wall", Moves { twist: ["set_back", "set_ahead"] })
     let ns = really.ns + lost_ns().to_i64()
-    for c in Plot.calls() {
+    for c in Plot.past([]) {
         if c.hit is .Some(p) {
             if p.fault == "set_back" { ns = ns - HOUR_NS.to_i64() }
             if p.fault == "set_ahead" { ns = ns + HOUR_NS.to_i64() }

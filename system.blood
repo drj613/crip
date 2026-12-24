@@ -120,6 +120,7 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     crip.internal.os_name, crip.internal.half, crip.internal.torn_order, crip.internal.short,
     crip.internal.rename_refusals, crip.internal.lock_refusals, crip.internal.open_refusals, crip.internal.read_order,
     crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed, crip.internal.new_seed,
+    crip.internal.len, crip.internal.resolve_refusals,
 ])
 pub trait FsRival {}
 
@@ -150,6 +151,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
     let exchange_faults = quote { crip.internal.rename_refusals($(std.meta.local(mut b, "_from")), $(std.meta.local(mut b, "_to"))) }
     let open_faults = quote { crip.internal.open_refusals($how) }
     let lock_faults = quote { crip.internal.lock_refusals($how) }
+    let resolve_faults = quote { crip.internal.resolve_refusals($path) }
     let ops: Vec<std.meta.ImplFn> = [
         body("read_text", quote {
             match crip.internal.text_order($path) {
@@ -161,8 +163,8 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
                 _ => $read_text?,
             }
         }),
-        shortened(mut b, svc, "Fs.read_some", "read_some", "fd, mut into", read_short, ""),
-        shortened(mut b, svc, "Fs.read_some_max", "read_some_max", "_fd, mut _into, _max_bytes", read_max_short, ""),
+        shortened(mut b, svc, "Fs.read_some", "read_some", "fd, mut into", one, read_short, ""),
+        shortened(mut b, svc, "Fs.read_some_max", "read_some_max", "_fd, mut _into, _max_bytes", max, read_max_short, ""),
         torn(mut b, svc, "Fs", "write_all", "fd, bytes", write_half, "ENOSPC"),
         torn(mut b, svc, "Fs", "write_at", "fd, at, bytes", write_at_half, "ENOSPC"),
         guard_with(mut b, svc, "Fs", "rename", "from, to", "from", rename_faults, "EIO"),
@@ -184,7 +186,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
         guard(mut b, svc, "Fs", "exists", "path", "path", "Denied", ""),
         guard(mut b, svc, "Fs", "exists_os", "path", "path:os", "Denied", ""),
         guard(mut b, svc, "Fs", "read_link", "path", "path", "NotFound,Denied", ""),
-        guard(mut b, svc, "Fs", "resolve", "path", "path", "NotFound,Denied", ""),
+        guard_with(mut b, svc, "Fs", "resolve", "path", "path", resolve_faults, ""),
         guard(mut b, svc, "Fs", "remove", "path", "path", "NotFound,Denied", "EIO"),
         guard(mut b, svc, "Fs", "remove_os", "path", "path:os", "NotFound,Denied", "EIO"),
         guard(mut b, svc, "Fs", "remove_tree", "path", "path", "Denied", "EIO"),
@@ -226,6 +228,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
     crip.internal.net_order, crip.internal.send_order, crip.internal.recv_order, crip.internal.net_readable,
     crip.internal.len, crip.internal.half, crip.internal.rest, crip.internal.one_byte, crip.internal.take_a, crip.internal.take_b,
     crip.internal.datagram_order, crip.internal.addrs_order, crip.internal.no_addrs,
+    crip.internal.net_mode, crip.internal.accept_refusals,
 ])
 pub trait NetRival {}
 
@@ -260,6 +263,8 @@ priv fn net_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     let recv_short = call_with(mut b, svc, "recv_upto", "fd, mut into", one)
     let send_to = call(mut b, svc, "send_to", "fd, addr, bytes")
     let readable = call(mut b, svc, "readable", "fd")
+    let on = std.meta.local(mut b, "on")
+    let set_mode = call(mut b, svc, "set_nonblocking", "fd, on")
     let addrs = call(mut b, svc, "local_addrs", "")
     let ops: Vec<std.meta.ImplFn> = [
         body("send", quote {
@@ -315,10 +320,10 @@ priv fn net_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
         socket_guard(mut b, svc, "join_multicast_v4", "_fd, _multiaddr, _interface", "EADDRNOTAVAIL", ""),
         socket_guard(mut b, svc, "set_mark", "_fd, _mark", "Denied", ""),
         socket_guard(mut b, svc, "connect_fd", "_fd, _addr", "ECONNREFUSED,TimedOut,EHOSTUNREACH", ""),
-        socket_guard(mut b, svc, "accept", "listener", "ECONNABORTED,EMFILE", ""),
-        socket_guard(mut b, svc, "accept_nonblocking", "listener", "WouldBlock,ECONNABORTED,EMFILE", ""),
+        accepting(mut b, svc, "accept"),
+        accepting(mut b, svc, "accept_nonblocking"),
         closing_socket(mut b, svc),
-        pass_fallible(mut b, svc, "set_nonblocking", "fd, on"),
+        body("set_nonblocking", quote { match crip.internal.net_mode($fd, $on) { _ => $set_mode? } }),
         pass_fallible(mut b, svc, "local_port", "fd"),
         pass_fallible(mut b, svc, "recv_from", "fd, mut into, max"),
         body("native_fd", quote { std.Option.None }),
@@ -365,7 +370,7 @@ priv fn unix_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
     Plot, Order, std.sys.Stdio,
     crip.internal.io_order, crip.internal.io_fault,
     crip.internal.stdin_order, crip.internal.stdout_order, crip.internal.is_tty,
-    crip.internal.half, crip.internal.short,
+    crip.internal.len, crip.internal.half, crip.internal.short,
 ])
 pub trait StdioRival {}
 
@@ -387,8 +392,8 @@ priv fn stdio_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let half = quote { $bytes[0..crip.internal.half($bytes)] }
     let is_tty = call(mut b, svc, "is_tty", "fd")
     let ops: Vec<std.meta.ImplFn> = [
-        stdin(mut b, svc, "read_in", "mut into", read_short),
-        stdin(mut b, svc, "read_in_max", "mut _into, _max_bytes", read_max_short),
+        stdin(mut b, svc, "read_in", "mut into", one, read_short),
+        stdin(mut b, svc, "read_in_max", "mut _into, _max_bytes", into_max, read_max_short),
         stdout(mut b, svc, "write_out", half, "<stdout>"),
         stdout(mut b, svc, "write_err_bytes", half, "<stderr>"),
         stdout(mut b, svc, "write_err_bytes_no_sigpipe", half, "<stderr>"),
@@ -775,13 +780,25 @@ priv fn socket_guard(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params
     let ask = quote { crip.internal.net_order($label, $fd, $faults, $lies) }
     failing(mut b, op, ask, go, go, path, faults, lie)
 }
+/// Taking the next connection, which finds nobody there only when the listener doesn't wait.
+priv fn accepting(mut b: std.meta.Builder, svc: std.meta.Def, op: str) -> std.meta.ImplFn {
+    let go = call(mut b, svc, op, "listener")
+    let fd = std.meta.local(mut b, "listener")
+    let path = std.meta.str_lit(mut b, "")
+    let label = std.meta.str_lit(mut b, "Net.$op")
+    let none = std.meta.str_lit(mut b, "")
+    let faults = quote { crip.internal.accept_refusals($fd) }
+    let ask = quote { crip.internal.net_order($label, $fd, $faults, $none) }
+    failing(mut b, op, ask, go, go, path, faults, "")
+}
 /// A write of a whole buffer. When it fails, none of it may have landed, or the first half.
 priv fn torn(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, half: std.meta.Expr, fault: str) -> std.meta.ImplFn {
     let go = call(mut b, svc, op, params)
     let path = std.meta.str_lit(mut b, "")
+    let bytes = std.meta.local(mut b, "bytes")
     let label = std.meta.str_lit(mut b, "$service.$op")
     let faults = std.meta.str_lit(mut b, fault)
-    let ask = quote { crip.internal.torn_order($label, $faults) }
+    let ask = quote { crip.internal.torn_order($label, crip.internal.len($bytes), $faults) }
     failing(mut b, op, ask, go, half, path, faults, fault)
 }
 /// `close` gives the handle up whatever it answers, so it can report an error but never be refused.
@@ -823,23 +840,23 @@ priv fn failing(mut b: std.meta.Builder, op: str, ask: std.meta.Expr, go: std.me
 }
 
 /// A read of an open file that may answer with less than there is.
-priv fn shortened(mut b: std.meta.Builder, svc: std.meta.Def, label: str, op: str, params: str, short: std.meta.Expr, path: str) -> std.meta.ImplFn {
+priv fn shortened(mut b: std.meta.Builder, svc: std.meta.Def, label: str, op: str, params: str, max: std.meta.Expr, short: std.meta.Expr, path: str) -> std.meta.ImplFn {
     let go = call(mut b, svc, op, params)
     let name = std.meta.str_lit(mut b, label)
     let blame = std.meta.str_lit(mut b, path)
     body(op, quote {
-        match crip.internal.read_order($name) {
+        match crip.internal.read_order($name, $max) {
             crip.Order.Refuse { fault } => fail crip.internal.io_fault("EIO", fault, $blame),
             crip.Order.Twist { twist } => $short?,
             _ => $go?,
         }
     })
 }
-priv fn stdin(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, short: std.meta.Expr) -> std.meta.ImplFn {
+priv fn stdin(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, max: std.meta.Expr, short: std.meta.Expr) -> std.meta.ImplFn {
     let go = call(mut b, svc, op, params)
     let label = std.meta.str_lit(mut b, "Stdio.$op")
     body(op, quote {
-        match crip.internal.stdin_order($label) {
+        match crip.internal.stdin_order($label, $max) {
             crip.Order.Refuse { fault } => fail crip.internal.io_fault("EIO", fault, "<stdin>"),
             crip.Order.Twist { twist } => if twist == 0 { $short? } else { 0 },
             _ => $go?,
@@ -849,10 +866,11 @@ priv fn stdin(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, 
 priv fn stdout(mut b: std.meta.Builder, svc: std.meta.Def, op: str, half: std.meta.Expr, path: str) -> std.meta.ImplFn {
     let go = call(mut b, svc, op, "bytes")
     let go_half = call_with(mut b, svc, op, "", half)
+    let bytes = std.meta.local(mut b, "bytes")
     let label = std.meta.str_lit(mut b, "Stdio.$op")
     let blame = std.meta.str_lit(mut b, path)
     body(op, quote {
-        match crip.internal.stdout_order($label) {
+        match crip.internal.stdout_order($label, crip.internal.len($bytes)) {
             crip.Order.Refuse { fault } => fail crip.internal.io_fault("BrokenPipe,ENOSPC", fault, $blame),
             crip.Order.Lie { fault } => match $go_half? { _ => fail crip.internal.io_fault("ENOSPC", fault, $blame) },
             _ => $go?,

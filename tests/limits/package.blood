@@ -1,0 +1,5 @@
+Package {
+    name: "limits"
+    deps: [Dep { name: "crip" }]
+    ffi: .Some { value: Ffi { symbols: [] } }
+}

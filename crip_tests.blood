@@ -662,3 +662,79 @@ test "plans round-trip through text, and nonsense is refused" {
         assert r.problem is .Some(.BadReplay { .. }) && r.attacks == 0
     }
 }
+
+test "an assault that attacks nothing fails" {
+    provide { Plot.Live } {
+        for options in [Options { skip: ["refuse", "lie", "repeat"] }, Options { target: "restart" }, Options { depth: 0 }] {
+            let r = assault("nothing", options) { let _ = worked_then_restarted(); .None }
+            // Skipping everything else still leaves the crashes.
+            if options.target.is_empty() && options.depth > 0 { assert r.survived(); continue }
+            assert !r.survived() && r.attacks == 0 && r.render().contains("NOTHING ATTACKED")
+        }
+        let all = assault("all skipped", .{ skip: ["refuse", "lie", "repeat"] }) { twice() }
+        assert !all.survived() && all.render().contains("NOTHING ATTACKED: the run made 2 calls, but none of them can be attacked with these options")
+        let none = assault("no moves", .{}) { let _ = Plot.order("A.b", Moves {}); .None }
+        assert !none.survived()
+    }
+}
+
+test "a call after the assault isn't recorded or limited" {
+    provide { Plot.Live } {
+        assault("done", .{ max_calls: 5 }) { let _ = twice(); .None }.assert_survived()
+        assert Plot.truced()
+        for _ in 0..20u64 { assert Plot.order("A.b", Moves { twist: ["x"] }) == .Pass }
+    }
+}
+
+test "calls up to the limit are allowed, before the truce and after it" {
+    provide { Plot.Live } {
+        Plot.begin([], 10)
+        for _ in 0..10u64 { let _ = Plot.order("A.b", Moves {}) }
+        Plot.truce()
+        for _ in 0..100_000u64 { let _ = Plot.order("A.b", Moves {}) }
+        assert Plot.calls().len() == 10
+    }
+}
+
+test "an outage is only tried where a call before the restart could tell" {
+    provide { Plot.Live, Tally.Live } {
+        let busy = Moves { refuse: ["Busy"] }
+        // The only other call comes after the restart, which ends any outage.
+        let once = assault("once", .{ skip: ["crash"] }) { let _ = Plot.order("A.b", busy); Plot.restart(); let _ = Plot.order("A.b", busy); .None }
+        assert once.attacks == 2
+        // Three calls fail before it: the outages end after 2 calls and after 3, not after the 6 there are.
+        let _ = assault("shorter", .{ skip: ["crash"] }) {
+            for _ in 0..4u64 { let _ = Plot.order("A.b", busy) }
+            Plot.restart()
+            for _ in 0..4u64 { let _ = Plot.order("A.b", busy) }
+            Tally.add(Plot.plan())
+            .None
+        }
+        let first = [p.clone() for p in Tally.seen() if p.starts_with("1:outage")]
+        assert first == ["1:outage:Busy", "1:outage:Busy:2", "1:outage:Busy:3"]
+    }
+}
+
+test "a dead program is told of trouble, not that its file is missing" {
+    provide { Plot.Live } {
+        Plot.begin([Strike { at: 1, attack: .Crash }], 10)
+        let moves = Moves { refuse: ["NotFound", "Denied"] }
+        assert Plot.order("Fs.read(/a)", moves) == .Refuse { fault: 1 }
+        assert Plot.order("Fs.read(/b)", moves) == .Refuse { fault: 1 }
+        // One that can only answer that still doesn't run.
+        assert Plot.order("Fs.read(/b)", Moves { refuse: ["NotFound"] }) == .Refuse { fault: 0 }
+    }
+}
+
+test "at depth 2, a change between the two attacks is noticed" {
+    provide { Plot.Live, Tally.Live } {
+        let r = assault("late change", .{ depth: 2 }) {
+            let pair = Plot.plan().contains("+")
+            let _ = Plot.order("A.a", Moves { twist: ["x"] })
+            let _ = Plot.order(if pair { "A.other" } else { "A.b" }, Moves {})
+            let _ = Plot.order("A.c", Moves { twist: ["x"] })
+            .None
+        }
+        assert r.render().contains("DRIFTED: \"1:twist:x+3:twist:x\" went differently: call 2 was A.b, and this time it was A.other.")
+    }
+}

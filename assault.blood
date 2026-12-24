@@ -39,6 +39,8 @@ pub enum Problem {
     BrokenAlready { rule: str },
     /// No call went through a rival, so there was nothing to attack.
     NoCalls,
+    /// Calls went through a rival, but the options, or the calls themselves, left nothing to attack.
+    NothingToAttack { calls: u64 },
     /// No call matched `Options.target`.
     NoTarget { text: str },
     /// No call in the untouched run can report this name from `Options.honest` or `Options.skip`.
@@ -49,8 +51,8 @@ pub enum Problem {
     /// planned from, so the scene depends on something else: threads, a real clock, or state left by the
     /// last run. An empty plan is the untouched run, which is made again at the end.
     Drifted { plan: Vec<Strike>, why: str },
-    /// `Options.only` names an attack this scene has no such call for, most likely because the code has
-    /// changed since.
+    /// `Options.only` names an attack this scene has no such call for, or a power cut with nothing left to
+    /// lose, most likely because the code has changed since.
     StaleReplay { plan: Vec<Strike>, why: str },
     /// `Options.max_runs` was reached with at least this many attacks still to try.
     OutOfRuns { left: u64 },
@@ -86,6 +88,8 @@ pub fn assault(name: str, options: Options, scene: () -> Option<str>) -> Report 
         let broke = scene()
         siege.learn(options, plan, broke, Plot.calls())
     }
+    // Whatever comes after the last run is no part of it.
+    Plot.truce()
     siege.finish()
 }
 
@@ -142,6 +146,10 @@ pub fn Siege.next(mut s: Siege) -> Option<Vec<Strike>> {
     let left = s.queue.len() + s.untried
     if left == 0 {
         if s.replaying { return .None }
+        if s.report.attacks == 0 {
+            s.report.problem = .Some(.NothingToAttack { calls: s.report.calls })
+            return .None
+        }
         s.again = true
         return .Some([])
     }
@@ -174,7 +182,9 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
             s.report.problem = .Some(.Drifted { plan: plan.clone(), why: why.clone() })
             return
         }
-        if missed(plan, calls) is .Some(why) {
+        let why = missed(plan, calls)
+        if why is .None && s.replaying { why = pointless(plan[plan.len() - 1], calls, broke.is_some()) }
+        if why is .Some(why) {
             s.report.problem = if s.replaying {
                 .Some(.StaleReplay { plan: plan.clone(), why: why.clone() })
             } else {
@@ -257,6 +267,16 @@ priv fn missed(plan: Vec<Strike>, calls: Vec<Call>) -> Option<str> {
     .None
 }
 
+/// Why `last`, a power cut that a report named, isn't the one it was, if it is one and isn't. A cut that
+/// loses nothing is no attack, so no report names one unless something else went wrong too.
+priv fn pointless(last: Strike, calls: Vec<Call>, broke: bool) -> Option<str> {
+    if !(last.attack is .Cut) { return .None }
+    let note = calls[last.at - 1].note.clone()
+    if note == UNFIT { .Some("the disk at call ${last.at} has nothing by that number, or less of it") }
+    else if note == NOTHING_LOST && !broke { .Some("the power cut at call ${last.at} had nothing like that to lose") }
+    else { .None }
+}
+
 pub fn Siege.finish(move s: Siege) -> Report { s.report.clone() }
 
 /// Whether the program is started again after call `i`, so that it's worth crashing there.
@@ -304,7 +324,7 @@ priv fn shorter(last: Strike, calls: Vec<Call>) -> Vec<u64> {
     if last.calls > 0 { return [] }
     let stopped: u64 = 0
     for i in last.at..calls.len() {
-        if restarts(calls[i]) { break }
+        // None are after a restart, which ends it.
         if calls[i].down { stopped += 1 }
     }
     let out: Vec<u64> = []

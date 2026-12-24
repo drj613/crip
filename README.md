@@ -152,7 +152,9 @@ Writing a second file and renaming it over the first survives them all.
   before the truce if you want that attacked as well.
 - Your code sees a crash as an error from every call, and what it answers then means nothing. For a rule
   like "it said saved, so it's there", check `!crip.Plot.crashed()` first.
-- Calls that can't fail but do answer something still run after a crash, and so does closing.
+- Calls that can't fail but do answer something, such as `debit() -> u64`, still run after a crash, and so
+  does closing. Nor is a crash ever placed at one, so work left half done just before it isn't found. If
+  the real call can fail, declare its error.
 - A program that loops for as long as every call fails traps after 100,000 calls. Skip `"crash"` for it.
 - Memory outlives the crash. Give your recovery fresh layers for anything that wouldn't.
 - With `depth: 2` and a second `restart()`, the recovery is crashed too.
@@ -207,12 +209,16 @@ tries only losing everything, and not even that once a cut has broken a rule by 
 then run it again.
 
 - The report says what was lost. In a replay such as `"6:cut:lose3"`, the number stands for one folder or
-  file.
+  file. A replay fails when nothing on the disk has that number any more, or the cut loses nothing, but
+  crip can't tell when the number now means another file.
 - The untouched run keeps everything, so a broken rule there is a plain bug.
 - Set up the scene with `Fs.write` and `Fs.make_dir_all`, which are flushed at once.
 - A bug that needs two separate things lost, and the rest kept, can be missed.
 - `SimDisk` always keeps new folders, and either all or none of the changed names in one folder. It counts
-  a sync with `.Ordered` as flushed. Leave its `ordered_volatile` fault off, or `power_cut` traps.
+  a sync with `.Ordered` as flushed. Leave its `ordered_volatile` fault off, or `power_cut` traps, and
+  `subsector_tear` too, or cuts named `zero` do something else.
+- A folder removed or renamed without flushing the one around it can come back. crip looks for that only
+  when it was done through a rival.
 - A cut counts as one attack towards `depth` only for what comes after it. With `depth: 2` and a second
   `power_cut()`, the recovery is attacked too.
 
@@ -283,7 +289,8 @@ dbg(crip.assault("settings", .{}) { ... }).assert_survived()
 Reports group attacks that broke the same rule, and in long runs show only the calls around each attack.
 Each finding's `calls` has them all.
 
-`assert_survived` also fails when nothing was attacked, when a rule was broken before any attack,
+`assert_survived` also fails when nothing was attacked, whether because no call went through a rival or
+because `skip`, `target` and `depth` left nothing to try, when a rule was broken before any attack,
 when attacks were left untried, when `honest` or `skip` names something no call can report, when `only`
 names an attack the code no longer has a call for, and when a scene made different calls from one run to
 the next. To check that last one, it makes the untouched run a second time at the end.
@@ -345,6 +352,8 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 - Errors are named by cause: `NotFound`, `ENOSPC`, `ECONNRESET`.
 - Each call is attacked only in ways the real service allows. A program that ran is never `NotFound`,
   `Fs.read_at` is never short, and closing is never refused.
+- `accept` finds nobody waiting only on a listener set not to wait with `Net.set_nonblocking`, through the
+  rival.
 - What can't be undone lasts: a reset connection stays dead until you close it, and lost time stays lost.
 - A failed write of a whole buffer (`Fs.write_all`, `Fs.write_at`, `Net.send`, `Stdio.write_out`) either
   wrote nothing (`refuse`) or left its first half behind (`lie`). A crash can do either too.

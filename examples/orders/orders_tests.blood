@@ -180,6 +180,26 @@ test "a connection lost for good ends its transaction, and fails the next one un
     }
 }
 
+test "a transaction that ended isn't mistaken for a new one by the same number after a restart" {
+    for power in [false, true] {
+        provide { crip.Plot.Live } {
+            crip.Plot.begin([.{ at: 2, attack: .Refuse, fault: "Connection" }], 100)
+            let was = provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+                let id = sql.Db.begin(.Deferred)?
+                assert (try sql.Db.commit(id)) is .Err(.Connection)
+                assert (try sql.Db.commit(id)) is .Err(.Transaction)
+                id
+            }
+            if power { let _ = crip.Plot.cut() } else { crip.Plot.restart() }
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+                let id = sql.Db.begin(.Deferred)?
+                assert id == was
+                sql.Db.commit(id)?
+            }
+        }
+    }
+}
+
 test "a payment that records its id survives a crash and running it again" {
     provide { crip.Plot.Live } {
         crip.assault("payment after a crash", .{ depth: 2 }) {

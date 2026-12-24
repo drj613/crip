@@ -54,8 +54,8 @@ priv fn in_tx(op: str, scope: str, what: str, moves: Moves) -> Order needs { Plo
     let name = label("$op$mark", what)
     let over = false
     if !Plot.truced() {
-        for c in Plot.calls() {
-            if c.op == RESTART { over = false }
+        for c in Plot.past([]) {
+            if restarts(c) { over = false }
             let ends = c.hit is .Some(p) && (p.attack is .Refuse || p.attack is .Outage) && p.fault != "Busy"
             if c.op.contains(mark) && ends { over = true }
         }

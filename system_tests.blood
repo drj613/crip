@@ -225,7 +225,7 @@ test "every attack on every file call can be carried out" {
             provide { std.sys.MemFs, Foe.Fs } { every_fs_call(); .None }
         }
         r.assert_survived()
-        assert (r.calls, r.attacks) == (48, 172)
+        assert (r.calls, r.attacks) == (48, 171)
     }
 }
 
@@ -720,5 +720,110 @@ test "random bytes differ from call to call, even over a fake" {
         assert std.sys.Random.bytes(0)?.is_empty()
         Plot.begin([], 100)
         assert std.sys.Random.bytes(16)? == first
+    }
+}
+
+test "a folder on the way to a path can only be missing before a step back up" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        Plot.begin([], 100)
+        for path in ["/d/new/file", "/d/../e", "/d/..dots", ""] { let _: Option<str> = try std.sys.Fs.resolve(path) }
+        assert offers() == [
+            "Fs.resolve(/d/new/file): Denied /  /  / false",
+            "Fs.resolve(/d/../e): NotFound,Denied /  /  / false",
+            "Fs.resolve(/d/..dots): Denied /  /  / false",
+            "Fs.resolve: NotFound,Denied /  /  / false",
+        ]
+        Plot.begin(one(1, .Refuse, "Denied"), 100)
+        assert why(match try std.sys.Fs.resolve("/d/new") { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }) == "Permission denied"
+    }
+}
+
+test "accepting finds nobody waiting only on a listener that was told not to wait" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer net_close(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for (on, expected) in [(false, "ECONNABORTED,EMFILE"), (true, "WouldBlock,ECONNABORTED,EMFILE")] {
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer net_close(move client)
+            Plot.begin([], 100)
+            std.sys.Net.set_nonblocking(listener, on)?
+            for nonblocking in [true, false] {
+                let got = if nonblocking { try std.sys.Net.accept_nonblocking(listener) } else { try std.sys.Net.accept(listener) }
+                match move got { .Ok(fd) => net_close(move fd), .Err(_) => {} }
+            }
+            let asked = [o.clone() for o in offers() if o.starts_with("Net.accept")]
+            assert asked.len() == 2 && asked.all({ o => o.contains(": $expected /") })
+        }
+    }
+}
+
+test "a call with no bytes to move can't fail" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.write("/f", raw("hello"))?
+        let fd = std.sys.Fs.open("/f", .ReadWrite)?
+        defer fs_close(move fd)
+        let got = std.bytes.Bytes.new()
+        Plot.begin([], 100)
+        std.sys.Fs.write_all(fd, raw(""))?
+        let _ = std.sys.Fs.write_at(fd, 0, raw(""))?
+        let _ = std.sys.Fs.read_some_max(fd, mut got, 0)?
+        assert offers() == ["Fs.write_all:  /  /  / false", "Fs.write_at:  /  /  / false", "Fs.read_some_max:  /  /  / false"]
+    }
+    provide { Plot.Live, std.sys.Stdio.Capture, Foe.Stdio } {
+        let got = std.bytes.Bytes.new()
+        Plot.begin([], 100)
+        std.sys.Stdio.write_out(raw(""))?
+        let _ = std.sys.Stdio.read_in_max(mut got, 0)?
+        assert offers() == ["Stdio.write_out:  /  /  / false", "Stdio.read_in_max:  /  /  / false"]
+    }
+}
+
+test "what broke for good works again after the power comes back" {
+    provide { Plot.Live, std.sys.Stdio.Capture, Foe.Stdio } {
+        let got = std.bytes.Bytes.new()
+        for restart in [true, false] {
+            Plot.begin(one(1, .Refuse, "BrokenPipe"), 100)
+            assert why(try std.sys.Stdio.write_out(raw("one"))) == "Broken pipe"
+            if restart { Plot.restart() } else { let _ = Plot.cut() }
+            assert why(try std.sys.Stdio.write_out(raw("two"))) == "ok"
+            std.sys.Stdio.Capture.feed_text("hello")
+            Plot.begin(one(1, .Twist, "closed"), 100)
+            assert std.sys.Stdio.read_in(mut got)? == 0
+            if restart { Plot.restart() } else { let _ = Plot.cut() }
+            assert std.sys.Stdio.read_in(mut got)? == 5
+        }
+    }
+}
+
+test "writing or opening a file again gives a flush something to do" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        for between in ["nothing", "write_all", "write_at", "open"] {
+            std.sys.Fs.write("/f", raw("hello"))?
+            let fd = std.sys.Fs.open("/f", .ReadWrite)?
+            defer fs_close(move fd)
+            Plot.begin(one(1, .Refuse, "EIO"), 100)
+            assert why(try std.sys.Fs.sync(fd, .Stable)) == "Input/output error"
+            match between {
+                "write_all" => std.sys.Fs.write_all(fd, raw("a"))?,
+                "write_at" => { let _ = std.sys.Fs.write_at(fd, 0, raw("a"))? },
+                "open" => fs_close(move std.sys.Fs.open("/f", .Read)?),
+                _ => {},
+            }
+            std.sys.Fs.sync(fd, .Stable)?
+            let calls = Plot.calls()
+            assert calls[calls.len() - 1].note.is_empty() == (between != "nothing")
+        }
+    }
+}
+
+test "a wall clock set ahead stays ahead" {
+    provide { Plot.Live, std.sys.Clock.Test, Foe.Clock } {
+        let hour: i64 = 3_600_000_000_000
+        let wall = std.sys.Clock.wall().ns
+        Plot.begin(one(1, .Twist, "set_ahead"), 100)
+        assert std.sys.Clock.wall().ns == wall + hour
+        assert std.sys.Clock.wall().ns == wall + hour
     }
 }
