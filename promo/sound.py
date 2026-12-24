@@ -72,7 +72,7 @@ pad(T['refuse'], T['repeat'] - T['refuse'], [38, 45, 53], .08, 700); pad(T['repe
 pad(T['lie'], T['report'] - T['lie'], [26, 38, 39, 45], .11, 380)                    # a semitone apart: something's off
 line(T['ok'], T['flip'], [38, None, None, None, 50, None, None, None], (600, 700), (.26, .28)); line(T['flip'], T['again'], [38, None, 39, None], (700, 900), (.28, .30)); line(T['again'], T['report'], [38, 39, 50, 39], (800, 2600), (.28, .44))
 pad(T['report'], T['fix'] - T['report'], [26, 33, 38], .13, 240)
-line(T['key'] + B / 2, T['zero'], MAJ, (400, 1900), (.16, .38)); line(T['zero'], T['found'], G, (1900, 2200), (.38, .38)); line(T['found'], T['mended'], [35, 35, 47, 42, 38, 35, 47, 45], (1000, 1700), (.34, .37)); line(T['mended'], T['end'], [45, 45, 57, 52, 49, 45, 61, 57], (1500, 2400), (.35, .38)); pad(T['key'], T['zero'] - T['key'], [38, 45, 54], .08, 700); pad(T['zero'], T['found'] - T['zero'], [43, 50, 59], .09, 1000); pad(T['found'], T['mended'] - T['found'], [35, 42, 50], .09, 700); pad(T['mended'], T['end'] - T['mended'], [33, 45, 52, 61], .09, 1000)
+line(T['key'] + B / 2, T['zero'], MAJ, (400, 1900), (.16, .38)); line(T['zero'], T['found'], G, (1900, 2200), (.38, .38)); half = (T['found'] + T['mended']) / 2; line(T['found'], half, [35, 35, 47, 42, 38, 35, 47, 45], (1000, 1500), (.34, .35)); line(half, T['mended'], [40, 40, 52, 47, 43, 40, 52, 50], (1300, 1900), (.35, .37)); line(T['mended'], T['end'], [45, 45, 57, 52, 49, 45, 61, 57], (1500, 2400), (.35, .38)); pad(T['key'], T['zero'] - T['key'], [38, 45, 54], .08, 700); pad(T['zero'], T['found'] - T['zero'], [43, 50, 59], .09, 1000); pad(T['found'], half - T['found'], [35, 42, 50], .09, 700); pad(half, T['mended'] - half, [40, 47, 55], .09, 800); pad(T['mended'], T['end'] - T['mended'], [33, 45, 52, 61], .09, 1000)
 line(T['end'], T['formed'], MAJ, (900, 3000), (.28, .42)); line(T['formed'], T['stop'] - B * 1.0, MAJ, (1900, 500), (.32, .12)); pad(T['formed'], T['stop'] - T['formed'] + .8, [38, 45, 50, 54, 57, 64], .085, 1300)
 for a, b, g in ((T['refuse'], T['crash'], 1), (T['bounces'][0], T['formed'], .9)):    # hats and claps
     for i in range(int(round((b - a) / (B / 2)))):
@@ -106,7 +106,8 @@ for t, n, p in zip(T['bounces'], (74, 78, 81, 86, 90), (.6, -.1, 0, .5, .2)): pi
 slam(T['zero'], 1.0); [ping(T['zero'], n, .5, p) for n, p in ((74, -.3), (78, .3), (81, 0), (62, 0))]
 slam(T['found'], .8); ticks(T['found'], 20, 60, .8); n = FOUND['bugs']   # one blip for every bug, then one ping for every fix
 for i in range(n): d = .10; x = tt(d); put('fx', T['found'] + i / n * T['tally'], np.sin(2 * np.pi * np.cumsum(260 * 1.045 ** i * (1 + 1.6 * (x / d) ** 2)) / SR) * dec(d, .035), .26, .2 + .5 * (i % 5 - 2) / 2, .25)
-ticks(T['found'] + T['tally'] + .2, 24, 40); slam(T['mended'], .95)
+ticks(T['found'] + T['tally'] + .05, 24, 60); slam(T['mended'], .95)
+for i, name in enumerate(FOUND['projects']): ping(T['names'] + i * B / 4, (71, 74, 78, 74, 76, 79, 83, 79, 78, 83)[i], .34, .3 * (-1) ** i); ticks(T['names'] + i * B / 4, len(name), 90, .8)
 for j in range(FOUND['fixed']): ping(T['mended'] + j * .055, (69, 73, 76, 78, 81)[j % 5] + 12 * (j // 5), .42, .15 + .5 * (rng.random() - .5))
 ticks(T['mended'] + .9, 14, 40)
 whoosh(T['end'] - .1, T['formed'], 1.3, 250, 8000); slam(T['formed'], 1.2); [ping(T['formed'], n, .55, p) for n, p in ((62, 0), (69, -.4), (74, .4), (78, -.2), (86, .2))]; ticks(T['formed'], 38, 60, .8); ticks(T['install'], 39, 60, 1.1); ticks(T['install'] + .8, 23, 60, .5)

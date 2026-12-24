@@ -2,7 +2,7 @@
 # Renders both videos: ./build.sh [workers]. Finished pieces in out/ are kept, so a stopped build picks up where it left off.
 set -euo pipefail
 cd "$(dirname "$0")"; mkdir -p out
-frames=1575 piece=93
+frames=1665 piece=93
 python3 sound.py out/track.wav
 for s in "1920 1080 wide" "1080 1920 tall"; do
   read -r w h n <<<"$s"

@@ -106,10 +106,11 @@ export function createType(g, W, H) {
       if (k) { const u = t - T.key, at = x + cw * 30; torn(g, at - cw * .18, y2 - px * .95, cw * 3.36, px * 1.3, RED, 5 + (u < .4 ? Math.floor(u * 12) * 13 : 0), .8); mono(px); g.fillStyle = INK; g.fillText('key', at, y2); g.fillStyle = GREY; g.fillText(')', at + cw * 3.3, y2); }
       if (t < T.zero) typed([['same 5 attacks.', PALE]], x, y2 + L.gap * 1.6, L.line, t, T.bounces[0] - .1, 40); else word('0 BROKE IT', t, T.zero, RED, x, y2 + L.gap * .75, tall ? 200 : 210, tall ? 912 : 760);
     } else if (t < T.end) {
-      scrim(1); const n = Math.max(2, Math.min(FOUND.bugs, 1 + Math.floor((t - T.found) / T.tally * FOUND.bugs))), size = tall ? 160 : 216, cap = tall ? 62 : 82, y0 = tall ? 1150 : 196, px = L.line;
-      typed([['so far, crip has found', GREY]], L.x, y0, px, t, T.found - .2, 60); let y = word(`${n} BUGS`, t, T.found, BLUE, L.x, y0 + (tall ? 28 : 36), size);
-      typed([[`reported in ${FOUND.projects} projects.`, BONE]], L.x, y + cap, px, t, T.found + T.tally + .2, 40);
-      y = word(`${FOUND.fixed} FIXED`, t, T.mended, RED, L.x, y + cap + (tall ? 34 : 62), size); typed([[`${FOUND.bugs - FOUND.fixed} still open.`, PALE]], L.x, y + cap, px, t, T.mended + .9, 40);
+      scrim(1); const n = Math.max(2, Math.min(FOUND.bugs, 1 + Math.floor((t - T.found) / T.tally * FOUND.bugs))), size = tall ? 160 : 216, cap = tall ? 62 : 82, y0 = tall ? 1134 : 196, px = L.line;
+      typed([['so far, crip has found', GREY]], L.x, y0, px, t, T.found - .2, 60); let y = word(`${n} BUGS`, t, T.found, BLUE, L.x, y0 + (tall ? 26 : 36), size) + cap;
+      typed([[`reported in ${FOUND.projects.length} projects.`, t < T.mended ? GREY : BONE]], L.x, y, px, t, T.found + T.tally + .05, 60);
+      if (t < T.mended) { const p2 = tall ? 52 : 48, lh = tall ? 63 : 76, col = wide(' '.repeat(10), p2); FOUND.projects.forEach((name, i) => typed([[name, BONE]], L.x + (i % 2) * col, y + (tall ? 72 : 96) + Math.floor(i / 2) * lh, p2, t, T.names + i * B / 4, 90)); }
+      y = word(`${FOUND.fixed} FIXED`, t, T.mended, RED, L.x, y + (tall ? 34 : 62), size); typed([[`${FOUND.bugs - FOUND.fixed} still open.`, PALE]], L.x, y + cap, px, t, T.mended + .9, 40);
     } else {
       const mid = (parts, y, px, t0, rate) => typed(parts, (W - wide(parts.map((p) => p[0]).join(''), px)) / 2, y, px, t, t0, rate), y = tall ? 1210 : 765;
       const s = g.createLinearGradient(0, y - 220, 0, y + 60); s.addColorStop(0, 'rgba(8,6,6,0)'); s.addColorStop(1, `rgba(8,6,6,${.8 * ramp(t, T.formed - .3, T.formed)})`); g.fillStyle = s; g.fillRect(0, y - 220, W, H);
