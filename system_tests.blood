@@ -474,6 +474,26 @@ test "a stream reads and writes short, and a send can fail halfway" {
     }
 }
 
+test "only a send of everything can stop halfway, in a crash too" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let (client, server) = dial()?
+        defer net_close(move client)
+        defer net_close(move server)
+        let got = std.bytes.Bytes.new()
+        Plot.begin([], 100)
+        std.sys.Net.send(client, raw("abcd"))?
+        let _ = std.sys.Net.send_from(client, std.bytes.Bytes.from_vec(raw("ef")), 0)?
+        let _ = std.sys.Net.send_vectored2(client, raw("g"), raw("h"))?
+        assert [(c.op.split("(")[0].clone(), c.moves.half.clone()) for c in Plot.calls()] == [("Net.send", "ECONNRESET"), ("Net.send_from", ""), ("Net.send_vectored2", "")]
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 8
+        got.clear()
+        Plot.begin([Strike { at: 1, attack: .Crash, fault: "half" }], 100)
+        assert (try std.sys.Net.send(client, raw("123456"))) is .Err(_)
+        Plot.restart()
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 3 && got.to_str()? == "123"
+    }
+}
+
 test "a connection that is gone stays gone until its socket is closed" {
     provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
         let (client, server) = dial()?
@@ -874,6 +894,19 @@ test "accepting finds nobody waiting only on a listener that was told not to wai
     }
 }
 
+test "a listener told not to wait is still that after an accept was attacked" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer net_close(move listener)
+        Plot.begin(one(2, .Refuse, "EMFILE"), 100)
+        std.sys.Net.set_nonblocking(listener, true)?
+        for _ in 0..2u64 { match try std.sys.Net.accept_nonblocking(listener) { .Ok(fd) => net_close(move fd), .Err(_) => {} } }
+        let calls = Plot.calls()
+        assert calls.len() == 3 && calls[1].hit is .Some(_)
+        assert calls[2].moves.refuse == ["WouldBlock", "ECONNABORTED", "EMFILE"]
+    }
+}
+
 test "a call with no bytes to move can't fail" {
     provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
         std.sys.Fs.write("/f", raw("hello"))?
@@ -909,6 +942,22 @@ test "what broke for good works again after the power comes back" {
             if restart { Plot.restart() } else { let _ = Plot.cut() }
             assert std.sys.Stdio.read_in(mut got)? == 5
         }
+    }
+}
+
+test "what broke for good works again after a truce" {
+    provide { Plot.Live, std.sys.Stdio.Capture, Foe.Stdio } {
+        let got = std.bytes.Bytes.new()
+        Plot.begin(one(1, .Refuse, "BrokenPipe"), 100)
+        assert why(try std.sys.Stdio.write_out(raw("one"))) == "Broken pipe"
+        Plot.truce()
+        assert why(try std.sys.Stdio.write_out(raw("two"))) == "ok"
+        assert std.sys.Stdio.Capture.stdout_text()? == "two"
+        std.sys.Stdio.Capture.feed_text("hello")
+        Plot.begin(one(1, .Twist, "closed"), 100)
+        assert std.sys.Stdio.read_in(mut got)? == 0
+        Plot.truce()
+        assert std.sys.Stdio.read_in(mut got)? == 5
     }
 }
 

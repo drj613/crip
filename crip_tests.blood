@@ -246,6 +246,13 @@ test "a target limits the attacks to matching calls, and must match something" {
         assert missed.render().contains("no call's name contains `target`, \"laod\"")
     }
 }
+
+test "a target that matches nothing is reported before a name that does" {
+    provide { Plot.Live } {
+        let r = assault("two typos", .{ target: "Elsewhere", honest: ["Mising"] }) { let _ = Plot.order("A.a", Moves { twist: ["x"] }); .None }
+        assert r.problem is .Some(.NoTarget { .. })
+    }
+}
 priv fn twice() -> Option<str> needs { Plot } {
     provide { Tally.Live, Store.Fake, Store.Rival } {
         let _: Option<str> = try Store.load("/a")
@@ -351,6 +358,14 @@ test "a crashed program may try far more calls than a live one, and they aren't 
         Plot.restart()
         assert save_with(1) is .None
         assert Plot.calls().len() == 103
+    }
+}
+
+test "a crashed program may make as many calls as the limit says" {
+    provide { Plot.Live } {
+        Plot.begin([Strike { at: 1, attack: .Crash }], 10)
+        for _ in 0..DEAD_CALLS + 1 { let _ = Plot.order("A.b", Moves { drop: true }) }
+        assert Plot.crashed() && Plot.calls().len() == DEAD_RECORDED + 1
     }
 }
 
@@ -627,6 +642,22 @@ test "running out of runs is a failure and says how much was left" {
     }
 }
 
+test "a search never runs more than it was allowed to" {
+    provide { Plot.Live } {
+        // One untouched run and 11 attacks.
+        for max_runs in [1u64, 3, 11] {
+            provide { Tally.Live } {
+                let r = assault("load", .{ max_runs }) {
+                    Tally.add("run")
+                    provide { Store.Fake, Store.Rival } { let _: Option<str> = try Store.load("/a"); .None }
+                }
+                assert r.problem is .Some(.OutOfRuns { .. }) && r.attacks == max_runs - 1
+                assert Tally.seen().filter({ t => t == "run" }).len() == max_runs
+            }
+        }
+    }
+}
+
 test "a scene that changes between runs is reported as drifting" {
     provide { Plot.Live, Tally.Live } {
         let r = assault("drift", .{}) {
@@ -883,6 +914,18 @@ test "cuts are still tried after an attack when only another attack broke a rule
             if first { .Some("first") } else if second && !lose.is_empty() { .Some("second, then a cut") } else { .None }
         }
         assert [plan_text(f.plan) for f in r.findings] == ["1:twist:x", "2:twist:y+3:cut:lost"]
+    }
+}
+
+test "a cut is still tried after two attacks when another only breaks a rule with a later attack" {
+    provide { Plot.Live } {
+        let r = assault("cut, or two attacks and a cut", .{ depth: 2 }) {
+            let (first, second, lose) = work_and_cut()
+            let third = Plot.order("A.c", Moves { twist: ["z"] }) != .Pass
+            if lose.is_empty() { .None } else if third { .Some("third after a cut") } else if first && second { .Some("both, then a cut") } else { .None }
+        }
+        let plans = [plan_text(f.plan) for f in r.findings]
+        assert plans.contains("3:cut:lost+4:twist:z") && plans.contains("1:twist:x+2:twist:y+3:cut:lost")
     }
 }
 

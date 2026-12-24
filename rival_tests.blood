@@ -3,6 +3,7 @@ namespace crip
 // ---- Values that can't be copied ----
 
 pub linear struct Key { id: u64 }
+pub linear enum Slot { Empty, Held { key: Key } }
 
 @derive(Eq, Show) pub enum Stuck { Shut, priv Rusted, Lost }
 
@@ -16,6 +17,7 @@ pub shareable service Locks {
     fn look(key: Key)
     fn hand(move id: (u64, str))
     fn check() fails { Stuck }
+    fn slot() -> Slot fails { Missing }
 }
 
 priv layer Locks.Fake: Locks {
@@ -26,9 +28,11 @@ priv layer Locks.Fake: Locks {
     fn look(_key: Key) {}
     fn hand(move _id: (u64, str)) {}
     fn check() {}
+    fn slot() -> Slot { .Held { key: Key { id: 4 } } }
 }
 
 priv fn spend(move k: Key) { let Key { .. } = move k }
+priv fn settle(move s: Slot) { match move s { .Empty => (), .Held { key } => spend(move key) } }
 
 test "a call that takes or answers something that can't be copied is never repeated, dropped or lied about" {
     provide { Plot.Live, Locks.Fake, Locks.Rival } {
@@ -41,6 +45,7 @@ test "a call that takes or answers something that can't be copied is never repea
         Locks.turn(move (2, Key { id: 4 }))
         Locks.hand(move (3, "three"))
         Locks.check()?
+        settle(move Locks.slot()?)
         let can = [(c.op.clone(), !c.moves.lie.is_empty(), c.moves.repeat, c.moves.drop) for c in Plot.calls()]
         assert can == [
             ("Locks.pair", false, false, false),
@@ -51,10 +56,25 @@ test "a call that takes or answers something that can't be copied is never repea
             ("Locks.hand", false, true, true),
             // This one reports its failures, so it can't fail without a word.
             ("Locks.check", true, true, false),
+            ("Locks.slot", false, false, false),
         ]
         // A variant no other package can name is never used.
         assert Plot.calls()[6].moves.refuse == ["Stuck.Shut", "Stuck.Lost"]
     }
+}
+
+test "a value that can't be copied is found inside an array or a buffer" {
+    let types: Vec<std.meta.TyNode> = [
+        .Named { def: def(0), args: [] }, .Str,
+        .Array { len: 2, elem: ty(0) }, .Buf { elem: ty(0) }, .Array { len: 2, elem: ty(3) },
+        .Array { len: 2, elem: ty(1) }, .Buf { elem: ty(1) },
+    ]
+    let schema = std.meta.Schema {
+        target: def(0), trait_def: def(0),
+        defs: [info("Key", .Struct { linear: true, fields: [] })],
+        def_attrs: [[]], types, implemented: [], uses: [],
+    }
+    assert [is_linear(schema, ty(i), 0) for i in 0..7u64] == [true, false, true, true, true, false, false]
 }
 
 // ---- What goes in an error's fields ----
