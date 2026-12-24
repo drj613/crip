@@ -21,16 +21,23 @@ pub enum Attack {
     /// The call never happens and the error lasts, so retrying doesn't help. An error that means the
     /// whole service is in trouble, such as `Timeout`, hits its other calls too.
     Outage,
+    /// Someone else does their work just before this call. Only tried where a scene provides
+    /// [[Plot.Shared]].
+    Meanwhile,
+    /// The power goes out at a [[power_cut]], and what wasn't flushed to the disk is lost or torn.
+    Cut,
 }
 
 /// Attack call number `at`, counting from 1. `fault` names the error to raise or the twist to use,
-/// as the call's [[Moves]] spell it (`Timeout`, `Error.Busy`, `unset`). It is empty for `Repeat`, and
-/// for `Crash` unless the call gets `half` done first.
+/// as the call's [[Moves]] spell it (`Timeout`, `Error.Busy`, `unset`). It is empty for `Repeat` and
+/// `Meanwhile`, and for `Crash` unless the call gets `half` done first. For `Cut` it says what is lost.
 @derive(Eq)
 pub struct Strike {
     pub at: u64,
     pub attack: Attack,
     pub fault: str = "",
+    /// How many calls an `Outage` fails before it ends, or 0 when it lasts until a restart.
+    pub calls: u64 = 0,
 }
 
 /// Every attack that makes sense on one call. A rival lists only what the real service could do, so
@@ -50,6 +57,10 @@ pub struct Moves {
     pub half: str = "",
     /// Whether the call answers nothing and has no errors, so that a crash can leave it out.
     pub drop: bool = false,
+    /// Whether someone else can do their work first. [[Plot.Shared]] fills this in.
+    pub meanwhile: bool = false,
+    /// What else a power cut here could leave behind. [[power_cut]] fills this in.
+    pub cuts: Vec<str> = [],
 }
 
 /// One call a rival saw: the operation, how it could be attacked, and the attack that hit it.
@@ -60,16 +71,22 @@ pub struct Call {
     pub hit: Option<Strike>,
     /// Whether an earlier crash or outage kept it from running.
     pub down: bool = false,
+    /// What else the report says about it.
+    pub note: str = "",
 }
 
-/// What [[Plot.restart]] is called among a run's calls.
+/// What [[Plot.restart]] and [[power_cut]] are called among a run's calls.
 priv const RESTART: str = "restart"
+priv const CUT: str = "power cut"
+
+/// Whether the program starts again at `c`.
+priv fn restarts(c: Call) -> bool { c.op == RESTART || c.op == CUT }
 
 /// What a rival layer must do with the call it is about to make. Each number is a position in the
 /// matching list of the [[Moves]] it asked with. `Drop` leaves the call out, and is only given to a
-/// call that asked with `drop`.
+/// call that asked with `drop`. `Meanwhile` never reaches a rival: [[Plot.Shared]] acts on it.
 @derive(Copy, Eq)
-pub enum Order { Pass, Refuse { fault: u64 }, Lie { fault: u64 }, Twist { twist: u64 }, Repeat, Drop }
+pub enum Order { Pass, Refuse { fault: u64 }, Lie { fault: u64 }, Twist { twist: u64 }, Repeat, Drop, Meanwhile }
 
 /// An outage under way, which began when call `op` reported `fault`.
 priv struct Down {
@@ -121,6 +138,10 @@ pub shareable service Plot {
     /// before this can be attacked with a crash, and a crash or an outage ends here. Call it in every
     /// run, crashed or not.
     fn restart()
+    /// Called by [[power_cut]], which is a restart too: what this run is to lose, or `""` for nothing.
+    fn cut() -> str
+    /// Adds a note to the last call, and what else a power cut there could leave.
+    fn note(text: str, cuts: Vec<str>)
     /// Whether this run has crashed. What the work answered then means nothing: a dead program
     /// answers nobody.
     fn crashed() -> bool
@@ -180,6 +201,28 @@ pub layer Plot.Live: Plot {
             s.calls.push(Call { op: RESTART.clone(), moves: Moves {}, hit: .None })
         }
     }
+    fn cut() -> str {
+        state.with_mutex { s =>
+            // `max_calls` is 0 until a run begins.
+            if s.max_calls == 0 { return "" }
+            s.dead = false
+            s.outages = []
+            let at = s.calls.len() + 1
+            let hit: Option<Strike> = .None
+            for p in s.plan { if p.at == at && p.attack is .Cut { hit = .Some(p.clone()) } }
+            let lose = if hit is .Some(p) { p.fault.clone() } else { "" }
+            s.calls.push(Call { op: CUT.clone(), moves: Moves {}, hit })
+            lose
+        }
+    }
+    fn note(text: str, cuts: Vec<str>) {
+        state.with_mutex { s =>
+            if s.calls.is_empty() { return }
+            let last = s.calls.len() - 1
+            s.calls[last].note = text.clone()
+            s.calls[last].moves.cuts = cuts.clone()
+        }
+    }
     fn crashed() -> bool {
         state.with_mutex { s => s.calls.any({ c => c.hit is .Some(p) && p.attack is .Crash }) }
     }
@@ -189,6 +232,24 @@ pub layer Plot.Live: Plot {
     fn plan() -> str {
         state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }
     }
+}
+
+/// Someone else who uses the same service as the code under test: another customer, a second worker, a
+/// person editing the same file. `act` does all of their work.
+pub shareable service Meanwhile {
+    fn act()
+}
+
+/// Also attacks each call by letting [[Meanwhile]] go first. Provide it with your
+/// `Meanwhile`, and the rivals in a second `provide` inside, so that they attack your code and not theirs.
+pub layer Plot.Shared: Plot needs { Plot, Meanwhile } {
+    fn order(op: str, moves: Moves) -> Order {
+        match Plot.order(op, Moves { meanwhile: true, ..moves.clone() }) {
+            .Meanwhile => { Meanwhile.act(); .Pass },
+            o => o,
+        }
+    }
+    ..
 }
 
 /// Lets a call after the truce through. One in a loop with no end traps, as it would before.
@@ -225,7 +286,7 @@ priv fn next_order(mut s: PlotState, op: str, moves: Moves) -> Order {
     }
     if hit is .Some(p) {
         if p.attack is .Crash { s.dead = true; s.dead_calls = 0 }
-        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), left: OUTAGE_CALLS }) }
+        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), left: if p.calls > 0 { p.calls - 1 } else { OUTAGE_CALLS } }) }
     }
     s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit, down })
     order
@@ -297,5 +358,7 @@ priv fn order_for(p: Strike, moves: Moves) -> Order fails { std.NotFound } {
             match dead_order(moves) { .Pass => fail std.NotFound {}, o => o }
         },
         .Outage => .Refuse { fault: moves.refuse.index_of(p.fault)? },
+        .Meanwhile => if moves.meanwhile { .Meanwhile } else { fail std.NotFound {} },
+        .Cut => fail std.NotFound {},
     }
 }

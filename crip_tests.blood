@@ -445,6 +445,102 @@ test "being refused one file doesn't put the others out of reach, but a dead dis
     }
 }
 
+/// Sends messages 1 to 3, trying each twice before going on to the next, and says which got through.
+priv fn send_three() -> Vec<u64> needs { Plot } {
+    let sent: Vec<u64> = []
+    for n in 1..4u64 {
+        for _ in 0..2u64 {
+            if Plot.order("Line.send", .{ refuse: ["Timeout"] }) == .Pass { sent.push(n); break }
+        }
+    }
+    sent
+}
+
+test "an outage that ends beats code that one failure and a lasting outage don't" {
+    provide { Plot.Live } {
+        let r = crip.assault("in order", .{}) {
+            let sent = send_three()
+            Plot.truce()
+            // None may be missing before one that got through.
+            if sent.len() > 0 && sent[sent.len() - 1] != sent.len() { .Some("a message was skipped") } else { .None }
+        }
+        assert [plan_text(f.plan) for f in r.findings] ==
+            ["1:outage:Timeout:2", "1:outage:Timeout:3", "1:outage:Timeout:5", "2:outage:Timeout:2", "2:outage:Timeout:3"]
+        assert r.render().contains("call 1  Line.send  <- outage: never ran, and reports Timeout 2 times\n    call 2  Line.send  <- never ran\n    call 3  Line.send\n")
+        // A kind that is skipped is skipped at any length.
+        crip.assault("no outages", .{ skip: ["outage"] }) {
+            let sent = send_three()
+            Plot.truce()
+            if sent.len() > 0 && sent[sent.len() - 1] != sent.len() { .Some("a message was skipped") } else { .None }
+        }.assert_survived()
+    }
+}
+
+/// One account that two people draw from.
+priv shareable service Bank {
+    fn balance() -> u64
+    fn set(cents: u64)
+    /// Takes `cents` only if they are there.
+    fn draw(cents: u64) -> bool
+}
+priv layer Bank.Fake: Bank {
+    let held: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(100)
+    fn balance() -> u64 { held.with_mutex { h => h } }
+    fn set(cents: u64) { held.with_mutex { h => h = cents } }
+    fn draw(cents: u64) -> bool { held.with_mutex { h => if h >= cents { h -= cents; true } else { false } } }
+}
+priv layer Bank.Rival: Bank needs { Bank, Plot } {
+    fn balance() -> u64 { let _ = Plot.order("Bank.balance", .{}); Bank.balance() }
+    fn set(cents: u64) { let _ = Plot.order("Bank.set", .{}); Bank.set(cents) }
+    fn draw(cents: u64) -> bool { let _ = Plot.order("Bank.draw", .{}); Bank.draw(cents) }
+}
+/// What both people took out.
+priv shareable service Purse {
+    fn put(cents: u64)
+    fn held() -> u64
+}
+priv layer Purse.Live: Purse {
+    let total: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    fn put(cents: u64) { total.with_mutex { t => t += cents } }
+    fn held() -> u64 { total.with_mutex { t => t } }
+}
+/// The other person takes 80, if it's there.
+priv layer OtherPerson: Meanwhile needs { Bank, Purse } {
+    fn act() { if Bank.draw(80) { Purse.put(80) } }
+}
+
+test "someone else acting between two calls beats a check that isn't part of the change" {
+    provide { Plot.Live } {
+        for safe in [false, true] {
+            let r = crip.assault("withdraw", .{}) {
+                provide { Bank.Fake, Purse.Live, OtherPerson, Plot.Shared } {
+                    provide { Bank.Rival } {
+                        if safe { if Bank.draw(80) { Purse.put(80) } } else {
+                            let had = Bank.balance()
+                            if had >= 80 { Bank.set(had - 80); Purse.put(80) }
+                        }
+                    }
+                    Plot.truce()
+                    if Purse.held() > 100 { .Some("${Purse.held()} came out of 100") } else { .None }
+                }
+            }
+            if safe { r.assert_survived() } else {
+                assert [plan_text(f.plan) for f in r.findings] == ["2:meanwhile"]
+                assert r.render().contains("call 2  Bank.set  <- meanwhile: someone else went first")
+            }
+        }
+        // Without a `Shared`, no one else is there to act.
+        let r = crip.assault("alone", .{ only: "1:meanwhile" }) { let _ = Plot.order("Bank.set", .{}); Plot.truce(); .None }
+        assert r.render().contains("NOT REPLAYED")
+        // Nothing but the restart comes to a dead program.
+        provide { Bank.Fake, Purse.Live, OtherPerson, Plot.Shared } {
+            Plot.begin([Strike { at: 1, attack: .Crash }, Strike { at: 2, attack: .Meanwhile }], 10)
+            for _ in 0..2u64 { let _ = Plot.order("Bank.set", .{ drop: true }) }
+            assert Purse.held() == 0
+        }
+    }
+}
+
 test "a question asked once is answered afresh after the crash or outage that stopped it" {
     provide { Plot.Live } {
         for plan in ["1:crash", "1:outage:Busy"] {
@@ -554,11 +650,11 @@ test "different calls are noticed even when the attack still happens" {
 }
 
 test "plans round-trip through text, and nonsense is refused" {
-    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short", "1:crash+5:crash:half", "2:outage:Timeout"] {
+    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short", "1:crash+5:crash:half", "2:outage:Timeout", "2:outage:Timeout:3", "4:meanwhile"] {
         let .Some(plan) = parse_plan(text) else { assert false; return }
         assert plan_text(plan) == text
     }
-    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:half:x"] {
+    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:half:x", "1:outage:Timeout:0", "1:outage:Timeout:x", "1:refuse:Timeout:2", "1:meanwhile:x"] {
         assert parse_plan(text) is .None
     }
     provide { Plot.Live } {

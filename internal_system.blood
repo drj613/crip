@@ -165,6 +165,32 @@ pub fn crip.internal.open_refusals(how: std.sys.OpenHow) -> str {
     if how is .CreateNew { "NotFound,Denied,EMFILE,Exists" } else { "NotFound,Denied,EMFILE" }
 }
 
+priv const SYNC_REFUSE: str = "EIO,ENOSPC"
+priv fn sync_label(fd: std.os.Fd) -> str { "Fs.sync(${fd.borrow().raw_fd()})" }
+pub fn crip.internal.sync_order(fd: std.os.Fd) -> Order needs { Plot } {
+    Plot.order(sync_label(fd), Moves { refuse: names(SYNC_REFUSE) })
+}
+pub fn crip.internal.sync_fault(fault: u64) -> std.sys.IoError { crip.internal.io_fault(SYNC_REFUSE, fault, "") }
+/// Whether this file's last flush failed with `EIO` and nothing was written since. Linux then drops what
+/// it couldn't write, so flushing again works and saves nothing: only writing it again does.
+pub fn crip.internal.nothing_to_flush(fd: std.os.Fd) -> bool needs { Plot } {
+    if Plot.truced() { return false }
+    let op = sync_label(fd)
+    let calls = Plot.calls()
+    let i = calls.len()
+    while i > 0 {
+        i = i - 1
+        let c = calls[i]
+        // Descriptor numbers are used again, so opening any file may have made this a different one.
+        if restarts(c) || c.op.starts_with("Fs.write") || c.op.starts_with("Fs.open") { return false }
+        if c.op == op && c.hit is .Some(p) && p.fault == "EIO" {
+            Plot.note("answered, but saved nothing: the failed flush had already lost it", [])
+            return true
+        }
+    }
+    false
+}
+
 /// Only a lock that was asked not to wait can answer that someone else holds it.
 pub fn crip.internal.lock_refusals(how: std.os.FlockMode) -> str {
     match how {

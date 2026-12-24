@@ -1,0 +1,199 @@
+/// `crip.power_cut`: cuts the power of a simulated disk, and says what else could have been lost.
+///
+/// A disk keeps what was flushed. Of everything else it may keep any part, so each run makes one choice
+/// and the search goes through the others: lose all of it, all but one thing, only one thing, or part of
+/// one file.
+namespace crip
+
+/// The name of the cut that loses everything that wasn't flushed. The others end in the number of the one
+/// thing they treat differently, in the order `std.sim.Disk` asks about them.
+priv const LOSE_ALL: str = "lost"
+/// Lose only this, and keep the rest.
+priv const LOSE: str = "lose"
+/// Keep only this, and lose the rest.
+priv const KEEP: str = "keep"
+/// Keep the rest, and only the first bytes of what changed in this file, as in `tear3@2`.
+priv const TEAR: str = "tear"
+/// Keep the rest, and this file's new length, but with zeros for what was added.
+priv const ZERO: str = "zero"
+/// Keep the rest, and all of this file but the first part that changed.
+priv const GAP: str = "gap"
+
+/// The disk writes this many bytes at once.
+priv const SECTOR: u64 = 512
+
+/// Cuts the power of the `std.sim.Disk` under your `std.sys.SimFs`, then starts the program again. Call it
+/// where a scene would call [[Plot.restart]], outside any rival or under one.
+///
+/// Files come back as they were last flushed, plus whatever part of the rest this run keeps. The untouched
+/// run keeps all of it.
+pub fn power_cut() needs { Plot, std.sim.Disk } {
+    // Write-order barriers make the first choice mean something else.
+    let barriers = (try std.sim.Disk.run(.OrderedVolatile)) is .Ok(.Flag { yes }) && yes
+    assert !barriers
+    let cut = Plot.cut()
+    let was = tree()
+    let flushed = dump()
+    let t = std.Tape.replaying_strict(choices(cut, room(was)))
+    std.sim.Disk.crash_from(mut t)
+    let now = tree()
+    Plot.note(lost_text(was, flushed, now), others(cut, was, flushed, now, t.used_draws().len()))
+}
+
+/// Everything on the disk, by path. A link holds `-> ` and its target.
+priv struct Tree {
+    priv files: Map<str, Vec<u8>>,
+    priv links: u64,
+    priv dirs: u64,
+}
+
+/// What a program would find on the disk now, flushed or not.
+priv fn tree() -> Tree needs { std.sim.Disk } {
+    let out = Tree { files: Map.new(), links: 0, dirs: 0 }
+    let left: Vec<str> = ["/", "."]
+    while (try left.pop()) is .Ok(dir) {
+        out.dirs += 1
+        let .Ok(.Entries { entries }) = try std.sim.Disk.run(.List { path: dir.clone() }) else { continue }
+        for e in entries {
+            let path = match dir { "/" => "/${e.name}", "." => e.name.clone(), _ => "$dir/${e.name}" }
+            match e.kind {
+                .Dir => left.push(path),
+                .Symlink => {
+                    out.links += 1
+                    let to = match try std.sim.Disk.run(.ReadLink { path: path.clone() }) { .Ok(.Text { text }) => text.clone(), _ => "?" }
+                    out.files.insert(path, std.bytes.of_str("-> $to"))
+                },
+                _ => match try std.sim.Disk.run(.Read { path: path.clone() }) {
+                    .Ok(.Bytes { bytes }) => { out.files.insert(path, bytes.clone()) },
+                    _ => {},
+                },
+            }
+        }
+    }
+    out
+}
+
+/// The files the disk would have if everything not flushed were lost. It leaves links out.
+priv fn dump() -> Map<str, Vec<u8>> needs { std.sim.Disk } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    if (try std.sim.Disk.run(.Dump)) is .Ok(.Files { files }) { for f in files { out.insert(f.0.clone(), f.1.clone()) } }
+    out
+}
+
+/// More choices than the disk can ask for: one for each folder, and for each file one, two more when it is
+/// torn, and one for each sector.
+priv fn room(was: Tree) -> u64 {
+    let n = was.dirs + 8
+    for bytes in was.files.values_view() { n += 4 + bytes.len() / SECTOR }
+    n
+}
+
+/// A cut's name in parts: `tear3@2` is `tear`, choice 3 and 2. `.None` when `name` isn't one.
+priv fn cut_parts(name: str) -> Option<(str, u64, u64)> {
+    for kind in [LOSE, KEEP, TEAR, ZERO, GAP] {
+        if !name.starts_with(kind) { continue }
+        let numbers = name.replace(kind, "").split("@")
+        let .Some(slot) = (try std.num.parse_u64(numbers[0])).ok() else { return .None }
+        if kind != TEAR && kind != GAP { return if numbers.len() == 1 { .Some((kind.clone(), slot, 0)) } else { .None } }
+        if numbers.len() != 2 { return .None }
+        let .Some(extra) = (try std.num.parse_u64(numbers[1])).ok() else { return .None }
+        return .Some((kind.clone(), slot, extra))
+    }
+    .None
+}
+priv fn is_cut(name: str) -> bool { name == LOSE_ALL || cut_parts(name) is .Some(_) }
+
+/// What to answer each time the disk asks. 0 loses a folder's changed names or a file's changed bytes and 1
+/// keeps them. For a file 2 keeps the first bytes, asking next how many, 3 asks about each sector, and 4 is
+/// [[ZERO]].
+priv fn choices(cut: str, n: u64) -> Vec<u64> {
+    let .Some((kind, slot, extra)) = cut_parts(cut) else { return [if cut == LOSE_ALL { 0 } else { 1 } for _ in 0..n] }
+    let out: Vec<u64> = [if kind == KEEP { 0 } else { 1 } for _ in 0..n]
+    let set: Vec<(u64, u64)> = if kind == LOSE { [(slot, 0)] }
+        else if kind == KEEP { [(slot, 1)] }
+        else if kind == TEAR { [(slot, 2), (slot + 1, extra)] }
+        else if kind == ZERO { [(slot, 4)] }
+        else { [(slot, 3), (slot + extra, 0)] }
+    for s in set { if s.0 < n { out[s.0] = s.1 } }
+    out
+}
+
+/// The cuts to try next if `cut`, which made `asked` choices, broke nothing.
+priv fn others(cut: str, was: Tree, flushed: Map<str, Vec<u8>>, now: Tree, asked: u64) -> Vec<str> {
+    if cut.is_empty() {
+        // The dump has no links, so with any about there may be something to lose.
+        if was.links == 0 && differing(was.files, flushed).is_empty() { return [] }
+        let out = ["$LOSE$i" for i in 0..asked if !idle(i, was, flushed)]
+        out.push(LOSE_ALL.clone())
+        return out
+    }
+    let lost = differing(was.files, now.files)
+    if lost.is_empty() { return [] }
+    if cut == LOSE_ALL { return ["$KEEP$i" for i in 0..asked if !idle(i, was, flushed)] }
+    let .Some((kind, slot, _)) = cut_parts(cut) else { return [] }
+    // The disk asks about every folder first.
+    if kind != LOSE || slot < was.dirs { return [] }
+    for path in lost {
+        if was.files.get_cloned(path) is .Some(new) && now.files.get_cloned(path) is .Some(old) { return parts_of(slot, old, new) }
+    }
+    []
+}
+
+/// Whether choice `i` is about the names in `/` or `.`, which come first, and none of them changed.
+priv fn idle(i: u64, was: Tree, flushed: Map<str, Vec<u8>>) -> bool {
+    if i > 1 || was.links > 0 { return false }
+    !differing(was.files, flushed).any({ p => if i == 0 { p.starts_with("/") && p.split("/").len() == 2 } else { !p.contains("/") } })
+}
+
+/// The ways to keep part of a file that changed from `old` to `new`.
+priv fn parts_of(slot: u64, old: Vec<u8>, new: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = first_change(old, new)
+    let changed = new.len() - first
+    for n in [1u64, changed / 2, if changed > 0 { changed - 1 } else { 0 }] {
+        let name = "$TEAR$slot@$n"
+        if n > 0 && n < changed && !out.contains(name) { out.push(name) }
+    }
+    if new.len() > old.len() { out.push("$ZERO$slot") }
+    // When the length changed the disk asks about that before the sectors.
+    if first / SECTOR != (std.num.max(new.len(), 1) - 1) / SECTOR {
+        out.push("$GAP$slot@${if old.is_empty() || old.len() == new.len() { 1u64 } else { 2 }}")
+    }
+    out
+}
+
+/// Where `new` first differs from `old`, looking no further than either goes.
+priv fn first_change(old: Vec<u8>, new: Vec<u8>) -> u64 {
+    let common = std.num.min(old.len(), new.len())
+    for i in 0..common { if old[i] != new[i] { return i } }
+    common
+}
+
+/// The paths that aren't the same in both, in order.
+priv fn differing(a: Map<str, Vec<u8>>, b: Map<str, Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = [p.clone() for p in a.keys_view() if a.get_cloned(p) != b.get_cloned(p)]
+    for p in b.keys_view() { if !a.contains(p) { out.push(p.clone()) } }
+    out.sort()
+    out
+}
+
+/// The report's words for a cut.
+priv fn lost_text(was: Tree, flushed: Map<str, Vec<u8>>, now: Tree) -> str {
+    let lost = differing(was.files, now.files)
+    if lost.is_empty() { return "nothing was lost" }
+    let shown = [fate(p, was.files.get_cloned(p), flushed.get_cloned(p), now.files.get_cloned(p)) for p in lost[0..std.num.min(lost.len(), LOST_SHOWN)]]
+    if lost.len() > LOST_SHOWN { shown.push("and ${count(lost.len() - LOST_SHOWN, "more file")}") }
+    std.text.join(shown, ", ")
+}
+priv const LOST_SHOWN: u64 = 4
+
+priv fn fate(path: str, was: Option<Vec<u8>>, flushed: Option<Vec<u8>>, now: Option<Vec<u8>>) -> str {
+    let .Some(new) = was else { return "$path is back" }
+    let .Some(left) = now else { return "$path is gone" }
+    if left.is_empty() { return "$path is empty" }
+    if now == flushed { return "$path is as it was before" }
+    let same = first_change(left, new)
+    if same == left.len() { return "$path has its first $same of ${count(new.len(), "byte")}" }
+    if left.len() == new.len() && left[same..left.len()].to_vec().all({ b => b == 0 }) { return "$path has zeros after its first ${count(same, "byte")}" }
+    "$path is part old, part new"
+}

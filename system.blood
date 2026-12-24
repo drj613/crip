@@ -196,7 +196,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
         guard(mut b, svc, "Fs", "copy_file_with", "from, to, opts", "to", "NotFound,Denied,ENOSPC", "EIO"),
         guard_with(mut b, svc, "Fs", "open", "path, how", "path", open_faults, ""),
         guard_with(mut b, svc, "Fs", "open_mode_os", "path, how, mode", "path:os", open_faults, ""),
-        guard(mut b, svc, "Fs", "sync", "fd, how", "", "EIO,ENOSPC", ""),
+        syncing(mut b, svc),
         guard(mut b, svc, "Fs", "sync_dir_os", "dir", "dir:os", "EIO", ""),
         guard(mut b, svc, "Fs", "read_at", "fd, at, len, mut into", "", "EIO", ""),
         guard(mut b, svc, "Fs", "truncate", "fd, len", "", "EIO", ""),
@@ -752,6 +752,17 @@ priv fn guard_with(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op:
     let lies = std.meta.str_lit(mut b, lie)
     let ask = quote { crip.internal.io_order($label, $path, $refuse, $lies) }
     failing(mut b, op, ask, go, go, path, refuse, lie)
+}
+/// `Fs.sync`, which after it failed once has nothing left to flush.
+priv fn syncing(mut b: std.meta.Builder, svc: std.meta.Def) -> std.meta.ImplFn {
+    let go = call(mut b, svc, "sync", "fd, how")
+    let fd = std.meta.local(mut b, "fd")
+    body("sync", quote {
+        match crip.internal.sync_order($fd) {
+            crip.Order.Refuse { fault } => fail crip.internal.sync_fault(fault),
+            _ => if crip.internal.nothing_to_flush($fd) { () } else { $go? },
+        }
+    })
 }
 /// A [[guard]] for `std.sys.Net`, labelled with the socket.
 priv fn socket_guard(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, refuse: str, lie: str) -> std.meta.ImplFn {
