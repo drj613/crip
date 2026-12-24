@@ -81,8 +81,12 @@ priv fn problem_text(p: Problem) -> str {
         .NoTarget { text } => "NOTHING ATTACKED: no call's name contains `target`, \"$text\"",
         .NoSuchFault { name } => "UNKNOWN NAME: no call in the untouched run can report \"$name\", which `honest` or `skip` lists. Copy names from a report, such as \"Trouble.Busy\"",
         .BadReplay { text } => "BAD REPLAY: \"$text\" isn't an attack like \"1:lie:Timeout\"",
-        .Drifted { plan } => "DRIFTED: \"${plan_text(plan)}\" didn't land. The scene must make the same calls every run, so give it fresh state and no threads or real clock",
-        .OutOfRuns { left } => "STOPPED EARLY: ${count(left, "attack")} left to try. Raise `max_runs` or lower `depth`",
+        .Drifted { plan, why } => {
+            let run = if plan.is_empty() { "a second run with no attack" } else { "\"${plan_text(plan)}\"" }
+            "DRIFTED: $run went differently: $why. A scene must make the same calls every run, so give it fresh state and no threads or real clock"
+        },
+        .StaleReplay { plan, why } => "NOT REPLAYED: \"${plan_text(plan)}\" didn't happen: $why. If the code has changed since the report, run all the attacks again",
+        .OutOfRuns { left } => "STOPPED EARLY: at least ${count(left, "attack")} left to try. Raise `max_runs` or lower `depth`",
     }
 }
 

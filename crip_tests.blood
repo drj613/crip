@@ -271,7 +271,21 @@ test "only replays a single attack" {
                 if got is .None && Tally.seen().len() == 1 { .Some("lied to") } else { .None }
             }
         }
-        assert r.attacks == 1 && r.findings.len() == 1 && r.findings[0].rule == "lied to"
+        assert (r.calls, r.attacks) == (1, 1) && r.findings.len() == 1 && r.findings[0].rule == "lied to"
+    }
+}
+
+test "a replay that no longer fits the code says so, instead of passing" {
+    provide { Plot.Live } {
+        for (only, why) in [
+            ("9:refuse:Trouble.Busy", "there is no call 9: the run made 2 calls"),
+            ("2:refuse:Trouble.Busy", "call 2 is Store.ping, which can't be attacked that way"),
+        ] {
+            let r = assault("old", .{ only: only.clone() }) { twice() }
+            assert !r.survived() && r.render().contains("NOT REPLAYED: \"$only\" didn't happen: $why.")
+        }
+        // A rule that is broken anyway isn't blamed on the attack.
+        assert assault("bad", .{ only: "1:lie:Trouble.Busy" }) { let _ = twice(); .Some("bad") }.problem is .Some(.BrokenAlready { .. })
     }
 }
 
@@ -347,7 +361,7 @@ test "only calls before a restart are crashed, and only when the scene restarts"
 
 test "a report shows what a crash kept from running" {
     provide { Plot.Live } {
-        let r = assault("crash", .{ only: "2:crash" }) { let _ = worked_then_restarted(); .Some("bad") }
+        let r = assault("crash", .{ only: "2:crash" }) { let _ = worked_then_restarted(); if Plot.crashed() { .Some("bad") } else { .None } }
         let text = r.render()
         assert text.contains("call 2  Store.ping  <- crashed: nothing runs until the restart\n    call 3  Store.save  <- never ran\n")
         assert text.contains("call 5  restart\n    call 6  Store.load\n")
@@ -421,6 +435,40 @@ test "errors about what was asked for, such as a missing file, don't last" {
     }
 }
 
+test "being refused one file doesn't put the others out of reach, but a dead disk does" {
+    provide { Plot.Live } {
+        let r = assault("two files", .{}) {
+            let refused: Vec<bool> = [Plot.order(op, Moves { refuse: ["Denied", "EIO"] }) is .Refuse { .. } for op in ["Fs.read(/a)", "Fs.read(/b)", "Fs.read(/a)"]]
+            if refused == [true, true, true] { .Some("no files") } else if refused == [true, false, true] { .Some("no /a") } else { .None }
+        }
+        assert [(plan_text(f.plan), f.rule.clone()) for f in r.findings] == [("1:outage:Denied", "no /a"), ("1:outage:EIO", "no files")]
+    }
+}
+
+test "a question asked once is answered afresh after the crash or outage that stopped it" {
+    provide { Plot.Live } {
+        for plan in ["1:crash", "1:outage:Busy"] {
+            Plot.begin(parse_plan(plan) ?? [], 10)
+            let moves = Moves { refuse: ["Busy"] }
+            assert Plot.order_once("Env.home", moves) == .Refuse { fault: 0 } && Plot.order_once("Env.home", moves) == .Refuse { fault: 0 }
+            Plot.restart()
+            assert Plot.order_once("Env.home", moves) == .Pass
+        }
+        // One that was answered before the crash can't be answered during it.
+        Plot.begin(parse_plan("2:crash") ?? [], 10)
+        let moves = Moves { refuse: ["Busy"] }
+        assert Plot.order_once("Env.home", moves) == .Pass && Plot.order("Env.set", moves) != .Pass
+        assert Plot.order_once("Env.home", moves) != .Pass
+        // An answer that isn't a failure outlives the crash.
+        Plot.begin(parse_plan("1:twist:unset+2:crash") ?? [], 10)
+        for _ in 0..2u64 {
+            assert Plot.order_once("Env.home", Moves { twist: ["unset"] }) == .Twist { twist: 0 }
+            let _ = Plot.order("Env.set", moves)
+            Plot.restart()
+        }
+    }
+}
+
 // ---- Setups that would otherwise pass for the wrong reason ----
 
 test "the plan under way can be read from inside the scene" {
@@ -453,6 +501,13 @@ test "running out of runs is a failure and says how much was left" {
             provide { Tally.Live, Store.Fake, Store.Rival } { let _: Option<str> = try Store.load("/a"); .None }
         }
         assert !r.survived() && r.problem is .Some(.OutOfRuns { left: 9 })
+        // A big search queues no more than it has runs for, but counts the rest.
+        let big = assault("pairs", .{ depth: 2, max_runs: 50 }) {
+            for _ in 0..40u64 { let _ = Plot.order("A.b", Moves { twist: ["x"] }) }
+            .None
+        }
+        // 40 single attacks run, then 9 of the 780 pairs.
+        assert big.problem is .Some(.OutOfRuns { left: 771 })
     }
 }
 
@@ -465,6 +520,36 @@ test "a scene that changes between runs is reported as drifting" {
             }
         }
         assert r.problem is .Some(.Drifted { .. })
+    }
+}
+
+/// Makes the calls that `ops` lists for each run in turn, and says how the search ended.
+priv fn shifting(ops: Vec<Vec<str>>) -> str needs { Plot } {
+    provide { Tally.Live } {
+        assault("shifting", .{}) {
+            let run = Tally.seen().len()
+            Tally.add("run")
+            for op in ops[std.num.min(run, ops.len() - 1)] { let _ = Plot.order(op, Moves { twist: ["x"] }) }
+            .None
+        }.render()
+    }
+}
+
+test "different calls are noticed even when the attack still happens" {
+    provide { Plot.Live } {
+        assert shifting([["A.a"], ["A.b"]]).contains("DRIFTED: \"1:twist:x\" went differently: call 1 was A.a, and this time it was A.b.")
+        assert shifting([["A.a", "A.b"], ["A.a"], ["A.c", "A.b"]]).contains("\"2:twist:x\" went differently: call 1 was A.a, and this time it was A.c.")
+        // What comes after an attack may be its doing, so only a second untouched run can tell.
+        assert shifting([["A.a"], ["A.a", "A.b"]]).contains("a second run with no attack went differently: there was no call 2, and this time it was A.b.")
+        assert shifting([["A.a"], ["A.a", "A.b"], ["A.a"]]) == "crip: shifting: 1 call, 1 attack, 0 broke it\n"
+        provide { Tally.Live } {
+            let leaky = assault("leaky", .{}) {
+                let _ = Plot.order("A.a", Moves { twist: ["x"] })
+                Tally.add("run")
+                if Tally.seen().len() == 3 { .Some("three runs in here") } else { .None }
+            }
+            assert leaky.render().contains("a second run with no attack went differently: this time, three runs in here.")
+        }
     }
 }
 

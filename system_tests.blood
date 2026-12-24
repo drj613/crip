@@ -225,7 +225,7 @@ test "every attack on every file call can be carried out" {
             provide { std.sys.MemFs, Foe.Fs } { every_fs_call(); .None }
         }
         r.assert_survived()
-        assert (r.calls, r.attacks) == (48, 160)
+        assert (r.calls, r.attacks) == (48, 129)
     }
 }
 
@@ -501,7 +501,7 @@ test "every attack on a dialled exchange can be carried out" {
             }
         }
         r.assert_survived()
-        assert (r.calls, r.attacks) == (10, 19)
+        assert (r.calls, r.attacks) == (10, 18)
     }
 }
 

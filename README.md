@@ -67,6 +67,14 @@ test "checkout never charges twice" {
 - Do the work on one thread. Calls from parallel tasks arrive in a different order each run, which is
   reported as `DRIFTED`.
 
+After a truce, calls aren't attacked, so it's also the place to ask for the work again. A failure should
+never leave something behind that blocks every later try, such as a temporary file or a held lock:
+
+```blood
+crip.Plot.truce()
+if (try save_settings("newer")) is .Err(_) { return .Some("can never save again") }
+```
+
 `examples/checkout` is the whole thing, with a buggy checkout and a fixed one.
 
 ## The attacks
@@ -77,7 +85,7 @@ test "checkout never charges twice" {
 | `lie` | The call runs, then reports an error anyway, like a lost reply. | Retries that do the work twice |
 | `twist` | The caller gets a legal answer that's easy to forget, such as an unset variable or a short read. | Assumptions about the happy path |
 | `repeat` | The call runs twice and answers once, like a duplicate delivery. | Operations that aren't safe to repeat |
-| `outage` | A refused call's error lasts: every later call to that service that can report it does. | Retries that give up badly, and cleanup that needs the service that failed |
+| `outage` | A refused call's error lasts, so trying again fails too. If it means the whole service is in trouble, so do its other calls. | Retries that give up badly, and cleanup that needs the service that failed |
 | `crash` | The program dies at the call. Nothing more runs, not even cleanup, until the scene restarts it. | Work left half done, and recovery that can't pick it up |
 
 Error fields are filled from the call's own arguments when the name and type match, else with zeros,
@@ -85,7 +93,13 @@ empty strings and lists, or an enum's first variant.
 
 An outage is tried only after the single refusal broke nothing and a later call could tell the
 difference. It ends at a restart, at the truce, or after failing 100 calls, so code that retries until it
-works isn't stuck. Errors about what was asked for, such as `NotFound` or `Exists`, never last.
+works isn't stuck. How far it reaches depends on the error's name:
+
+- `Timeout`, `Busy`, `Connection`, `Unavailable`, `Offline`, `EIO`, `ENOSPC` and others like them stop
+  every call to the service that can report them.
+- Most others, such as `Denied` or `Declined`, stop only the same call: being refused one file says
+  nothing about the next.
+- `NotFound`, `Exists` and others about what was asked for never last.
 
 ### Crashes
 
@@ -136,7 +150,8 @@ Writing a second file and renaming it over the first survives them all.
 - With `depth: 2` and a second `restart()`, the recovery is crashed too.
 - `MemFs` keeps every write, as a disk does when only the program dies. To cut the power instead, use
   Blood's `SimDisk` and `SimFs`, and call `std.sim.Disk.crash(seed)` after the restart: writes that
-  weren't flushed are lost or torn.
+  weren't flushed are lost or torn. The seed picks what is lost, and any one seed may lose nothing that
+  matters, so run the whole assault in a loop over at least 32 of them.
 
 ## Options
 
@@ -162,8 +177,9 @@ Reports group attacks that broke the same rule, and in long runs show only the c
 Each finding's `calls` has them all.
 
 `assert_survived` also fails when nothing was attacked, when a rule was broken before any attack,
-when attacks were left untried, when `honest` or `skip` names something no call can report, and when a
-scene made different calls from one run to the next.
+when attacks were left untried, when `honest` or `skip` names something no call can report, when `only`
+names an attack the code no longer has a call for, and when a scene made different calls from one run to
+the next. To check that last one, it makes the untouched run a second time at the end.
 
 ## If your code traps
 

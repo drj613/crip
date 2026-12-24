@@ -44,10 +44,14 @@ pub enum Problem {
     NoSuchFault { name: str },
     /// `Options.only` isn't an attack.
     BadReplay { text: str },
-    /// Following the same plan, the run made different calls, so it depends on something else:
-    /// threads, a real clock, or state left by the last run.
-    Drifted { plan: Vec<Strike> },
-    /// `Options.max_runs` was reached with this many attacks still to try.
+    /// The run that followed `plan` made different calls before its last attack than the run it was
+    /// planned from, so the scene depends on something else: threads, a real clock, or state left by the
+    /// last run. An empty plan is the untouched run, which is made again at the end.
+    Drifted { plan: Vec<Strike>, why: str },
+    /// `Options.only` names an attack this scene has no such call for, most likely because the code has
+    /// changed since.
+    StaleReplay { plan: Vec<Strike>, why: str },
+    /// `Options.max_runs` was reached with at least this many attacks still to try.
     OutOfRuns { left: u64 },
 }
 
@@ -89,51 +93,98 @@ pub fn assault(name: str, options: Options, scene: () -> Option<str>) -> Report 
 /// as it can be.
 pub struct Siege {
     priv report: Report,
-    priv queue: std.VecDeque<Vec<Strike>>,
+    priv queue: std.VecDeque<Planned>,
+    /// Attacks that `max_runs` leaves no room for, so are only counted.
+    priv untried: u64,
+    /// The names of the calls each planned-from run made.
+    priv parents: Vec<Vec<str>>,
+    /// The entry of `parents` that the plan under way was made from.
+    priv parent: u64,
+    /// Whether the untouched run is being made a second time, to see that nothing changed.
+    priv again: bool,
     priv replaying: bool,
     priv runs: u64,
     priv max_runs: u64,
+}
+
+priv struct Planned {
+    priv plan: Vec<Strike>,
+    /// The entry of `Siege.parents` for the run it extends.
+    priv parent: u64,
 }
 
 pub fn Siege.new(name: str, options: Options) -> Siege {
     let s = Siege {
         report: Report { name: name.clone(), calls: 0, attacks: 0, findings: [], problem: .None },
         queue: std.VecDeque.new(),
+        untried: 0,
+        parents: [],
+        parent: 0,
+        again: false,
         replaying: !options.only.is_empty(),
         runs: 0,
         max_runs: options.max_runs,
     }
+    s.queue.push_back(Planned { plan: [], parent: 0 })
     if s.replaying {
         match parse_plan(options.only) {
-            .Some(plan) => s.queue.push_back(plan),
+            .Some(plan) => s.queue.push_back(Planned { plan, parent: 0 }),
             .None => s.report.problem = .Some(.BadReplay { text: options.only.clone() }),
         }
-    } else {
-        s.queue.push_back([])
     }
     s
 }
 
 /// The next plan to run, or `.None` when the siege is over.
 pub fn Siege.next(mut s: Siege) -> Option<Vec<Strike>> {
-    if s.report.problem is .Some(_) || s.queue.is_empty() { return .None }
-    if s.runs == s.max_runs {
-        s.report.problem = .Some(.OutOfRuns { left: s.queue.len() })
+    if s.report.problem is .Some(_) || s.again { return .None }
+    let left = s.queue.len() + s.untried
+    if left == 0 {
+        if s.replaying { return .None }
+        s.again = true
+        return .Some([])
+    }
+    if s.runs == s.max_runs && !s.replaying {
+        s.report.problem = .Some(.OutOfRuns { left })
         return .None
     }
     s.runs += 1
-    s.queue.pop_front()
+    let next = s.queue.pop_front()?
+    s.parent = next.parent
+    .Some(next.plan)
+}
+
+/// Queues `plan`, which extends run `parent`.
+priv fn Siege.add(mut s: Siege, plan: Vec<Strike>, parent: u64) {
+    if s.runs + s.queue.len() < s.max_runs { s.queue.push_back(Planned { plan: plan.clone(), parent }) } else { s.untried += 1 }
 }
 
 /// Takes in how `plan` went: the rule it broke, if any, and the calls it made.
 pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Option<str>, calls: Vec<Call>) {
-    let landed: u64 = 0
-    for c in calls { if c.hit is .Some(_) { landed += 1 } }
-    if landed != plan.len() {
-        s.report.problem = .Some(.Drifted { plan: plan.clone() })
+    if s.again {
+        let why: Option<str> = if broke is .Some(rule) { .Some("this time, $rule") } else { changed(s.parents[0], calls, .None) }
+        if why is .Some(w) { s.report.problem = .Some(.Drifted { plan: [], why: w.clone() }) }
         return
     }
+    if !plan.is_empty() {
+        // A replay is planned from the untouched run, which is only sure to match up to the first attack.
+        let until = if s.replaying { plan[0].at } else { plan[plan.len() - 1].at }
+        if changed(s.parents[s.parent], calls, .Some(until)) is .Some(why) {
+            s.report.problem = .Some(.Drifted { plan: plan.clone(), why: why.clone() })
+            return
+        }
+        if missed(plan, calls) is .Some(why) {
+            s.report.problem = if s.replaying {
+                .Some(.StaleReplay { plan: plan.clone(), why: why.clone() })
+            } else {
+                .Some(.Drifted { plan: plan.clone(), why: why.clone() })
+            }
+            return
+        }
+    }
+    let ran = s.parents.len()
     if plan.is_empty() {
+        s.parents.push([c.op.clone() for c in calls])
         s.report.calls = calls.len()
         if broke is .Some(rule) {
             s.report.problem = .Some(.BrokenAlready { rule: rule.clone() })
@@ -159,8 +210,10 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
         return
     }
     if s.replaying { return }
-    if outlasting(plan, calls, options) is .Some(longer) { s.queue.push_back(longer) }
+    if outlasting(plan, calls, options) is .Some(longer) { s.add(longer, s.parent) }
     if plan.len() >= options.depth { return }
+    // They can be long, so aren't kept when `max_runs` leaves no room for a plan that needs them.
+    if !plan.is_empty() && s.runs + s.queue.len() < s.max_runs { s.parents.push([c.op.clone() for c in calls]) }
     let from = if plan.is_empty() { 0 } else { plan[plan.len() - 1].at }
     let dead = false
     for i in 0..calls.len() {
@@ -170,9 +223,30 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
         for next in attacks_on(calls[i], i + 1, restarts_after(calls, i), options) {
             let longer = plan.clone()
             longer.push(next.clone())
-            s.queue.push_back(longer)
+            s.add(longer, ran)
         }
     }
+}
+
+/// How `calls` differ from the names in `was`, looking no further than call number `until`.
+priv fn changed(was: Vec<str>, calls: Vec<Call>, until: Option<u64>) -> Option<str> {
+    for i in 0..until ?? std.num.max(was.len(), calls.len()) {
+        if i >= was.len() && i >= calls.len() { return .None }
+        if i >= calls.len() { return .Some("call ${i + 1} was ${was[i]}, and this time there wasn't one") }
+        if i >= was.len() { return .Some("there was no call ${i + 1}, and this time it was ${calls[i].op}") }
+        if calls[i].op != was[i] { return .Some("call ${i + 1} was ${was[i]}, and this time it was ${calls[i].op}") }
+    }
+    .None
+}
+
+/// Why an attack in `plan` didn't happen, if one didn't.
+priv fn missed(plan: Vec<Strike>, calls: Vec<Call>) -> Option<str> {
+    for p in plan {
+        if p.at > calls.len() { return .Some("there is no call ${p.at}: the run made ${count(calls.len(), "call")}") }
+        let c = calls[p.at - 1]
+        if !(c.hit is .Some(hit) && hit == p) { return .Some("call ${p.at} is ${c.op}, which can't be attacked that way") }
+    }
+    .None
 }
 
 pub fn Siege.finish(move s: Siege) -> Report { s.report.clone() }
@@ -189,13 +263,13 @@ priv fn outlasting(plan: Vec<Strike>, calls: Vec<Call>, options: Options) -> Opt
     if plan.is_empty() { return .None }
     let last = plan[plan.len() - 1].clone()
     let op = calls[last.at - 1].op.clone()
-    if !(last.attack is .Refuse) || is_answer(last.fault) { return .None }
+    if !(last.attack is .Refuse) { return .None }
     let outage = Strike { at: last.at, attack: .Outage, fault: last.fault.clone() }
     if skipped(options, op, outage) { return .None }
     for i in last.at..calls.len() {
         let c = calls[i]
         if c.op == RESTART { return .None }
-        if service_of(c.op) == service_of(op) && c.moves.refuse.contains(last.fault) {
+        if lasts_until(op, last.fault, c.op, c.moves) {
             let out: Vec<Strike> = plan[0..plan.len() - 1].to_vec()
             out.push(outage)
             return .Some(out)

@@ -18,8 +18,8 @@ pub enum Attack {
     /// The program dies at this call: nothing more runs, not even cleanup, until the scene calls
     /// [[Plot.restart]].
     Crash,
-    /// The call never happens, and neither does any later one to the same service that can report the
-    /// same error, so retrying doesn't help.
+    /// The call never happens and the error lasts, so retrying doesn't help. An error that means the
+    /// whole service is in trouble, such as `Timeout`, hits its other calls too.
     Outage,
 }
 
@@ -71,9 +71,9 @@ priv const RESTART: str = "restart"
 @derive(Copy, Eq)
 pub enum Order { Pass, Refuse { fault: u64 }, Lie { fault: u64 }, Twist { twist: u64 }, Repeat, Drop }
 
-/// An outage under way: every call to `service` that can report `fault` does.
+/// An outage under way, which began when call `op` reported `fault`.
 priv struct Down {
-    priv service: str,
+    priv op: str,
     priv fault: str,
     /// Calls it may still fail before it ends by itself, so that code which retries until it works
     /// isn't stuck forever.
@@ -84,6 +84,8 @@ priv const OUTAGE_CALLS: u64 = 100
 /// than `max_calls`: one that looks for a free name can try thousands.
 priv const DEAD_RECORDED: u64 = 100
 priv const DEAD_CALLS: u64 = 100_000
+/// Checks made after a truce may read far more than the work did, so they get at least this many calls.
+priv const TRUCE_CALLS: u64 = 100_000
 
 priv struct PlotState {
     priv plan: Vec<Strike>,
@@ -98,6 +100,8 @@ priv struct PlotState {
     priv dead: bool,
     /// Calls it made since.
     priv dead_calls: u64,
+    /// Calls made since the truce.
+    priv truce_calls: u64,
     priv outages: Vec<Down>,
 }
 
@@ -120,7 +124,8 @@ pub shareable service Plot {
     /// Whether this run has crashed. What the work answered then means nothing: a dead program
     /// answers nobody.
     fn crashed() -> bool
-    /// Stops recording and attacking for the rest of the run.
+    /// Stops recording and attacking for the rest of the run. A run that then makes 100,000 more calls,
+    /// or `Options.max_calls` if that is more, traps.
     fn truce()
     /// Whether `truce` was called, or no run has begun.
     fn truced() -> bool
@@ -133,7 +138,7 @@ pub shareable service Plot {
 
 pub layer Plot.Live: Plot {
     let state: std.sync.Shared<std.sync.Mutex<PlotState>> =
-        std.sync.Shared.new_mutex(PlotState { plan: [], calls: [], max_calls: 0, truce: true, given: 0, live_calls: 0, dead: false, dead_calls: 0, outages: [] })
+        std.sync.Shared.new_mutex(PlotState { plan: [], calls: [], max_calls: 0, truce: true, given: 0, live_calls: 0, dead: false, dead_calls: 0, truce_calls: 0, outages: [] })
 
     fn begin(plan: Vec<Strike>, max_calls: u64) {
         state.with_mutex { s =>
@@ -144,18 +149,22 @@ pub layer Plot.Live: Plot {
             s.given = 0
             s.live_calls = 0
             s.dead = false
+            s.truce_calls = 0
             s.outages = []
         }
     }
     fn order(op: str, moves: Moves) -> Order {
-        state.with_mutex { s => if s.truce { .Pass } else { next_order(mut s, op, moves) } }
+        state.with_mutex { s => if s.truce { quiet_order(mut s) } else { next_order(mut s, op, moves) } }
     }
     fn order_once(op: str, moves: Moves) -> Order {
         state.with_mutex { s =>
-            if s.truce { return .Pass }
+            if s.truce { return quiet_order(mut s) }
             for c in s.calls {
-                if c.op != op { continue }
+                // A call that a crash or an outage stopped got no answer, so there is none to repeat.
+                let stopped = c.down || (c.hit is .Some(p) && (p.attack is .Crash || p.attack is .Outage))
+                if c.op != op || stopped { continue }
                 let hit = c.hit.clone()
+                if s.dead || outage_of(s, op, moves) is .Some(_) { return next_order(mut s, op, moves) }
                 let _ = next_order(mut s, op, Moves {})
                 return if hit is .Some(p) && (try order_for(p, moves)) is .Ok(o) { o } else { .Pass }
             }
@@ -180,6 +189,14 @@ pub layer Plot.Live: Plot {
     fn plan() -> str {
         state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }
     }
+}
+
+/// Lets a call after the truce through. One in a loop with no end traps, as it would before.
+priv fn quiet_order(mut s: PlotState) -> Order {
+    s.truce_calls += 1
+    // `max_calls` is 0 until a run begins.
+    assert s.max_calls == 0 || s.truce_calls <= std.num.max(TRUCE_CALLS, s.max_calls)
+    .Pass
 }
 
 /// Records the next call, and answers what the plan has in store for it.
@@ -208,7 +225,7 @@ priv fn next_order(mut s: PlotState, op: str, moves: Moves) -> Order {
     }
     if hit is .Some(p) {
         if p.attack is .Crash { s.dead = true; s.dead_calls = 0 }
-        if p.attack is .Outage { s.outages.push(Down { service: service_of(op), fault: p.fault.clone(), left: OUTAGE_CALLS }) }
+        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), left: OUTAGE_CALLS }) }
     }
     s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit, down })
     order
@@ -222,14 +239,25 @@ priv fn dead_order(moves: Moves) -> Order {
 }
 
 priv fn outage_order(mut s: PlotState, op: str, moves: Moves) -> Order {
+    let .Some(i) = outage_of(s, op, moves) else { return .Pass }
+    s.outages[i].left -= 1
+    let fault: Option<u64> = try moves.refuse.index_of(s.outages[i].fault)
+    .Refuse { fault: fault ?? 0 }
+}
+
+/// Which outage under way stops a call to `op`, if one does.
+priv fn outage_of(s: PlotState, op: str, moves: Moves) -> Option<u64> {
     for i in 0..s.outages.len() {
-        if s.outages[i].left == 0 || s.outages[i].service != service_of(op) { continue }
-        if (try moves.refuse.index_of(s.outages[i].fault)) is .Ok(fault) {
-            s.outages[i].left -= 1
-            return .Refuse { fault }
-        }
+        let down = s.outages[i]
+        if down.left > 0 && lasts_until(down.op, down.fault, op, moves) { return .Some(i) }
     }
-    .Pass
+    .None
+}
+
+/// Whether an outage that began when `began` reported `fault` stops a later call to `op`. Being refused
+/// one file says nothing about the next, so most errors last only for the very same call.
+priv fn lasts_until(began: str, fault: str, op: str, moves: Moves) -> bool {
+    moves.refuse.contains(fault) && !is_answer(fault) && (began == op || (is_trouble(fault) && service_of(began) == service_of(op)))
 }
 
 /// `Fs` for `Fs.write(/a.txt)`.
@@ -238,10 +266,22 @@ priv fn service_of(op: str) -> str { op.split(".")[0].clone() }
 /// Whether error `name` says something about what was asked for, such as a missing file, and not that
 /// the service is in trouble.
 priv fn is_answer(name: str) -> bool {
+    ends_in(name, ["NotFound", "Missing", "Exists", "NotDir", "IsDir", "NotEmpty", "Malformed", "WouldBlock"])
+}
+
+/// Whether error `name` says the whole service is in trouble, whatever was asked of it.
+priv fn is_trouble(name: str) -> bool {
+    ends_in(name, [
+        "Timeout", "TimedOut", "Busy", "Overloaded", "Unavailable", "Unreachable", "Offline", "Down",
+        "Connect", "Connection", "Disconnected", "TemporaryFailure",
+        "EIO", "ENOSPC", "ENOMEM", "EMFILE", "ENETUNREACH", "EHOSTUNREACH",
+    ])
+}
+
+/// Whether the last part of `name`, such as `Busy` in `Trouble.Busy`, is one of `words`.
+priv fn ends_in(name: str, words: Vec<str>) -> bool {
     let parts = name.split(".")
-    let last = parts[parts.len() - 1]
-    for a in ["NotFound", "Missing", "Exists", "NotDir", "IsDir", "NotEmpty", "Malformed", "WouldBlock"] { if a == last { return true } }
-    false
+    words.contains(parts[parts.len() - 1])
 }
 
 /// The order that carries out `p` on a call open to `moves`. Fails when `moves` doesn't list it.
