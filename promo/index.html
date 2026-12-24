@@ -1,0 +1,14 @@
+<!doctype html><meta charset=utf8>
+<style>html,body{margin:0;background:#0a0a0a}canvas{display:block;position:absolute;left:0;top:0;image-rendering:pixelated}</style>
+<script type="importmap">{"imports":{"three":"./node_modules/three/build/three.module.js"}}</script>
+<body><script type=module>
+import * as THREE from 'three'; import {createScene} from './scene.js'; import {FONTS,drawAttack,drawTag} from './type.js';
+const q=new URLSearchParams(location.search), W=+q.get('w'), H=+q.get('h'), S=+q.get('s')||2;
+const r=new THREE.WebGLRenderer({preserveDrawingBuffer:true,antialias:false}); r.setPixelRatio(1); r.setSize(W/S,H/S,false);
+r.debug.onShaderError=(gl,p,v,f)=>console.log('SHADER',gl.getShaderInfoLog(v),gl.getShaderInfoLog(f));
+r.domElement.style.width=W+'px'; r.domElement.style.height=H+'px'; document.body.append(r.domElement);
+const st=document.createElement('style');st.textContent=FONTS;document.head.append(st);
+await Promise.all([document.fonts.load('40px Anton'),document.fonts.load('500 40px Plex')]);
+const o=document.createElement('canvas');o.width=W;o.height=H;document.body.append(o);const g=o.getContext('2d');
+const s=createScene(r,W/S,H/S); window.draw=t=>{const a=performance.now();s.render(t);g.clearRect(0,0,W,H);if(q.get('type')!=='0'){drawAttack(g,W,H);const a=s.anchor();drawTag(g,W,H,a.x*W,a.y*H,'Payments.charge')}r.getContext().finish();return performance.now()-a}; window.ready=true;
+</script>
