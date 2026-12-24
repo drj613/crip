@@ -226,7 +226,9 @@ priv fn fate(path: str, was: Option<Vec<u8>>, flushed: Option<Vec<u8>>, now: Opt
     let .Some(new) = was else { return "$path is back" }
     let .Some(left) = now else { return "$path is gone" }
     if left.is_empty() { return "$path is empty" }
-    if now == flushed { return "$path is as it was before" }
+    // A link is never torn, and `flushed` leaves links out, so one that changed is the old one.
+    let old_link = flushed is .None && first_change(left, std.bytes.of_str("-> ")) == 3
+    if now == flushed || old_link { return "$path is as it was before" }
     let same = first_change(left, new)
     if same == left.len() { return "$path has its first $same of ${count(new.len(), "byte")}" }
     if left.len() == new.len() && left[same..left.len()].to_vec().all({ b => b == 0 }) { return "$path has zeros after its first ${count(same, "byte")}" }
