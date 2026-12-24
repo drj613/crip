@@ -1,4 +1,5 @@
-/// Apart from crip's own tests because catching a trap needs `ffi`, and crip itself asks for no permissions.
+/// Apart from crip's own tests because catching a trap needs `ffi`, as do `std.sys.Caps` and `std.sys.HostTelemetry`,
+/// and crip itself asks for no permissions.
 namespace limits
 
 test "code that never stops calling traps, before the truce and after it" {
@@ -12,5 +13,67 @@ test "code that never stops calling traps, before the truce and after it" {
             crip.Plot.truce()
             for _ in 0..100_001u64 { let _ = crip.Plot.order("A.b", crip.Moves {}) }
         })
+    }
+}
+
+test "a finding or a problem fails the test, and nothing else does" {
+    provide { std.os.Libc, std.test.TrapChild, crip.Plot.Live } {
+        for (want, passes) in [("", true), ("BROKEN: refused", false), ("NOTHING ATTACKED", false)] {
+            let r = crip.assault("scene", .{}) {
+                if want == "NOTHING ATTACKED" { return .None }
+                let refused = crip.Plot.order("A.b", crip.Moves { refuse: ["Busy"] }) is .Refuse { .. }
+                if refused && !want.is_empty() { .Some("refused") } else { .None }
+            }
+            assert r.survived() == passes
+            // A failed check ends a test, so it has to happen in another process.
+            let (status, said) = std.test.child_report(|| { r.assert_survived() })?
+            assert (status == 0) == passes
+            assert said.contains(want)
+        }
+    }
+}
+
+// ---- Optional features and what the host reveals ----
+
+@derive(Copy, crip.CapsRival, crip.HostTelemetryRival)
+priv struct Foe {}
+
+priv layer AllThere: std.sys.Caps {
+    fn query(_cap: std.sys.Cap) -> std.sys.CapState { .Yes }
+}
+
+/// A host with no quota, which has throttled this program twice before.
+priv layer Host: std.sys.HostTelemetry {
+    fn sample() -> std.sys.TelemetrySnapshot { std.sys.TelemetrySnapshot { now_ns: 5, logical_cpus: 8, nr_periods: 10, nr_throttled: 2, throttled_us: 300 } }
+}
+
+test "an optional feature can be missing or denied, for as long as the program runs" {
+    provide { crip.Plot.Live, AllThere, Foe.Caps } {
+        let cases: Vec<(str, std.sys.CapState)> = [("", .Yes), ("1:twist:no", .No), ("1:twist:denied", .Denied)]
+        for (plan, answer) in cases {
+            crip.Plot.begin(crip.parse_plan(plan) ?? [], 10)
+            assert [std.sys.Caps.query(c) for c in [std.sys.Cap.IoUring, .Epoll, .IoUring]] == [answer, .Yes, answer]
+            // Only the first question about a feature can be attacked.
+            let calls = [(c.op.clone(), c.moves.twist.len()) for c in crip.Plot.calls()]
+            let (uring, epoll) = ("Caps.query(${std.sys.Cap.IoUring.name()})", "Caps.query(${std.sys.Cap.Epoll.name()})")
+            assert calls == [(uring.clone(), 2), (epoll, 2), (uring, 0)]
+        }
+    }
+}
+
+priv fn sample_under(plan: str) -> std.sys.TelemetrySnapshot needs { crip.Plot, std.sys.HostTelemetry } {
+    crip.Plot.begin(crip.parse_plan(plan) ?? [], 10)
+    std.sys.HostTelemetry.sample()
+}
+
+test "a host can reveal nothing, or have just used up its quota" {
+    provide { crip.Plot.Live, Host, Foe.HostTelemetry } {
+        let normal = sample_under("")
+        assert crip.Plot.calls()[0].op == "HostTelemetry.sample" && crip.Plot.calls()[0].moves.twist == ["no_signal", "throttled"]
+        assert normal.logical_cpus == 8 && normal.quota_us == 0
+        assert sample_under("1:twist:no_signal") == std.sys.TelemetrySnapshot { now_ns: 5 }
+        assert sample_under("1:twist:throttled") == std.sys.TelemetrySnapshot {
+            now_ns: 5, logical_cpus: 8, quota_us: 100_000, nr_periods: 11, nr_throttled: 3, throttled_us: 100_300,
+        }
     }
 }

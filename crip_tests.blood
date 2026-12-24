@@ -118,6 +118,7 @@ test "a truce stops both the attacks and the recording" {
         Plot.begin([Strike { at: 1, attack: .Refuse, fault: "Trouble.Busy" }], 100)
         Plot.truce()
         provide { Tally.Live, Store.Fake, Store.Rival } { assert Store.load("/a")? == "body of /a" }
+        Plot.restart()
         assert Plot.calls().is_empty()
     }
 }
@@ -210,6 +211,10 @@ test "honest errors are refused but never used to lie" {
             provide { Tally.Live, Store.Fake, Store.Rival } { let _: Option<str> = try Store.load("/a"); .None }
         }
         assert r.attacks == 9
+        // One that a call can only refuse with, or only lie about, is no typo.
+        for moves in [Moves { refuse: ["Busy"], twist: ["x"] }, Moves { lie: ["Busy"], twist: ["x"] }] {
+            assault("one way", .{ honest: ["Busy"] }) { let _ = Plot.order("A.b", moves); .None }.assert_survived()
+        }
     }
 }
 
@@ -445,6 +450,15 @@ test "being refused one file doesn't put the others out of reach, but a dead dis
     }
 }
 
+test "an outage of one service leaves the others working" {
+    provide { Plot.Live } {
+        Plot.begin(parse_plan("1:outage:EIO") ?? [], 10)
+        let moves = Moves { refuse: ["EIO"] }
+        let refused: Vec<bool> = [Plot.order(op, moves) != .Pass for op in ["Fs.read(/a)", "Net.send(3)", "Fs.read(/b)", "Net.recv(3)"]]
+        assert refused == [true, false, true, false]
+    }
+}
+
 /// Sends messages 1 to 3, trying each twice before going on to the next, and says which got through.
 priv fn send_three() -> Vec<u64> needs { Plot } {
     let sent: Vec<u64> = []
@@ -550,9 +564,15 @@ test "a question asked once is answered afresh after the crash or outage that st
             Plot.restart()
             assert Plot.order_once("Env.home", moves) == .Pass
         }
+        // So is one that an outage of another call stopped.
+        Plot.begin(parse_plan("1:outage:Busy") ?? [], 10)
+        let moves = Moves { refuse: ["Busy"] }
+        assert Plot.order("Env.set", moves) != .Pass && Plot.order_once("Env.home", moves) != .Pass
+        Plot.restart()
+        assert Plot.order_once("Env.home", moves) == .Pass
+        assert Plot.calls()[3].moves.refuse == ["Busy"]
         // One that was answered before the crash can't be answered during it.
         Plot.begin(parse_plan("2:crash") ?? [], 10)
-        let moves = Moves { refuse: ["Busy"] }
         assert Plot.order_once("Env.home", moves) == .Pass && Plot.order("Env.set", moves) != .Pass
         assert Plot.order_once("Env.home", moves) != .Pass
         // An answer that isn't a failure outlives the crash.
@@ -587,7 +607,7 @@ test "forgetting the rival is a failure, not a pass" {
 test "a rule broken before any attack is reported as that" {
     provide { Plot.Live } {
         let r = assault("broken", .{}) { provide { Tally.Live, Store.Fake, Store.Rival } { Store.ping(); .Some("bad") } }
-        assert r.problem is .Some(.BrokenAlready { .. }) && r.attacks == 0
+        assert r.problem is .Some(.BrokenAlready { .. }) && r.attacks == 0 && r.findings.is_empty()
     }
 }
 
@@ -637,6 +657,7 @@ test "different calls are noticed even when the attack still happens" {
         assert shifting([["A.a", "A.b"], ["A.a"], ["A.c", "A.b"]]).contains("\"2:twist:x\" went differently: call 1 was A.a, and this time it was A.c.")
         // What comes after an attack may be its doing, so only a second untouched run can tell.
         assert shifting([["A.a"], ["A.a", "A.b"]]).contains("a second run with no attack went differently: there was no call 2, and this time it was A.b.")
+        assert shifting([["A.a", "A.b"], ["A.a", "A.b"], ["A.a", "A.b"], ["A.a"]]).contains("a second run with no attack went differently: call 2 was A.b, and this time there wasn't one.")
         assert shifting([["A.a"], ["A.a", "A.b"], ["A.a"]]) == "crip: shifting: 1 call, 1 attack, 0 broke it\n"
         provide { Tally.Live } {
             let leaky = assault("leaky", .{}) {
@@ -654,7 +675,7 @@ test "plans round-trip through text, and nonsense is refused" {
         let .Some(plan) = parse_plan(text) else { assert false; return }
         assert plan_text(plan) == text
     }
-    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:half:x", "1:outage:Timeout:0", "1:outage:Timeout:x", "1:refuse:Timeout:2", "1:meanwhile:x"] {
+    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:half:x", "1:outage:Timeout:0", "1:outage:Timeout:x", "1:refuse:Timeout:2", "1:meanwhile:x", "5", "1:crash:half:2", "1:outage:Timeout:2:3"] {
         assert parse_plan(text) is .None
     }
     provide { Plot.Live } {
@@ -736,5 +757,132 @@ test "at depth 2, a change between the two attacks is noticed" {
             .None
         }
         assert r.render().contains("DRIFTED: \"1:twist:x+3:twist:x\" went differently: call 2 was A.b, and this time it was A.other.")
+    }
+}
+
+// ---- What a report means ----
+
+test "each rule lists only the attacks that broke it, and says whether half of a call ran" {
+    provide { Plot.Live } {
+        let r = assault("two rules", .{ skip: ["refuse"] }) {
+            let first = Plot.order("A.a", Moves { twist: ["x", "y"] })
+            let second = Plot.order("A.b", Moves { refuse: ["Busy", "Full"], lie: ["Busy", "Full"], half: "Full" })
+            if first is .Twist { .. } { .Some("first") } else if second is .Lie { .. } { .Some("second") } else { .None }
+        }
+        let text = r.render()
+        assert text.count("also broken by") == 2
+        assert text.contains("replay with only: \"1:twist:x\"\n    also broken by: \"1:twist:y\"  A.a\n  BROKEN: second\n")
+        assert text.contains("replay with only: \"2:lie:Busy\"\n    also broken by: \"2:lie:Full\"  A.b\n")
+        assert text.contains("<- lied: it worked, but reported Busy\n")
+        let half = assault("half", .{ only: "1:lie:Full" }) {
+            if Plot.order("A.b", Moves { lie: ["Full"], half: "Full" }) is .Lie { .. } { .Some("torn") } else { .None }
+        }
+        assert half.render().contains("<- failed halfway: half of it ran, then reported Full\n")
+    }
+}
+
+test "a run of 16 calls is shown whole, and a longer one isn't" {
+    provide { Plot.Live } {
+        for (n, whole) in [(16u64, true), (17, false)] {
+            let text = assault("run", .{}) {
+                for i in 0..n { let _ = Plot.order("step $i", Moves { twist: if i == 0 { ["odd"] } else { [] } }) }
+                if Plot.calls()[0].hit.is_some() { .Some("bad step") } else { .None }
+            }.render()
+            assert text.contains(" ... ") == !whole
+            assert text.contains("call $n  step ${n - 1}\n") == whole
+        }
+    }
+}
+
+// ---- Replays and drift, in detail ----
+
+/// Asks once, and once more to put right what the first answer got wrong.
+priv fn ask_and_fix() -> Option<str> needs { Plot } {
+    if Plot.order("A.ask", Moves { twist: ["x"] }) == .Pass { let _ = Plot.order("A.done", Moves {}); return .None }
+    if Plot.order("A.fix", Moves { twist: ["y"] }) == .Pass { .None } else { .Some("never fixed") }
+}
+
+test "a replay of two attacks allows for what the first one changed" {
+    provide { Plot.Live, Tally.Live } {
+        let r = assault("pair", .{ depth: 2 }) { ask_and_fix() }
+        assert [plan_text(f.plan) for f in r.findings] == ["1:twist:x+2:twist:y"]
+        let again = assault("replay", .{ only: "1:twist:x+2:twist:y" }) { Tally.add(Plot.plan()); ask_and_fix() }
+        assert again.problem is .None && again.attacks == 1
+        assert [f.rule.clone() for f in again.findings] == ["never fixed"]
+        // It runs untouched, then attacked, and that is all.
+        assert Tally.seen() == ["no attack", "1:twist:x+2:twist:y"]
+    }
+}
+
+test "a replay ignores what limits a search" {
+    provide { Plot.Live } {
+        for options in [
+            Options { only: "1:twist:x", max_runs: 1 },
+            Options { only: "1:twist:x", target: "elsewhere" },
+            Options { only: "1:twist:x", skip: ["Mising"], honest: ["Mising"] },
+        ] {
+            let r = assault("replay", options) { if Plot.order("A.a", Moves { twist: ["x"] }) == .Pass { .None } else { .Some("twisted") } }
+            assert r.problem is .None && r.findings.len() == 1
+        }
+    }
+}
+
+test "a run that drifted is neither an attack nor a finding" {
+    provide { Plot.Live } {
+        // The first attacked run calls something else, or the same thing when it can no longer be attacked.
+        for (op, moves, why) in [
+            ("A.other", Moves { twist: ["x"] }, "call 1 was A.a, and this time it was A.other"),
+            ("A.a", Moves {}, "call 1 is A.a, which can't be attacked that way"),
+        ] {
+            let r = assault("drift", .{}) {
+                if Plot.plan() == "no attack" { let _ = Plot.order("A.a", Moves { twist: ["x"] }); return .None }
+                let _ = Plot.order(op, moves)
+                .Some("bad")
+            }
+            assert (r.attacks, r.findings.len()) == (0, 0)
+            assert r.render().contains("DRIFTED: \"1:twist:x\" went differently: $why.")
+        }
+    }
+}
+
+// ---- Power cuts, without a disk ----
+
+/// Makes two calls that can be twisted, then cuts the power of a disk that can lose everything, or all but
+/// one thing. Says what the calls answered and what was lost.
+priv fn work_and_cut() -> (bool, bool, str) needs { Plot } {
+    let first = Plot.order("A.a", Moves { twist: ["x"] }) != .Pass
+    let second = Plot.order("A.b", Moves { twist: ["y"] }) != .Pass
+    let lose = Plot.cut()
+    Plot.note("", if lose.is_empty() { ["lost"] } else if lose == "lost" { ["keep0"] } else { [] })
+    (first, second, lose)
+}
+
+test "cuts are still tried after an attack when only another attack broke a rule" {
+    provide { Plot.Live } {
+        let r = assault("cut later", .{}) {
+            let (first, second, lose) = work_and_cut()
+            if first { .Some("first") } else if second && !lose.is_empty() { .Some("second, then a cut") } else { .None }
+        }
+        assert [plan_text(f.plan) for f in r.findings] == ["1:twist:x", "2:twist:y+3:cut:lost"]
+    }
+}
+
+test "cuts can be skipped, and after an attack only losing everything is tried" {
+    provide { Plot.Live } {
+        let cases: Vec<(Vec<str>, Vec<str>)> = [
+            ([], ["1:twist:x", "2:twist:y", "3:cut:lost", "1:twist:x+3:cut:lost", "2:twist:y+3:cut:lost", "3:cut:keep0"]),
+            (["A.a:cut"], ["1:twist:x", "2:twist:y", "3:cut:lost", "1:twist:x+3:cut:lost", "2:twist:y+3:cut:lost", "3:cut:keep0"]),
+            (["cut"], ["1:twist:x", "2:twist:y"]),
+        ]
+        for (skip, expected) in cases {
+            provide { Tally.Live } {
+                assault("cuts", .{ skip: skip.clone() }) { let _ = work_and_cut(); Tally.add(Plot.plan()); .None }.assert_survived()
+                let tried = [p.clone() for p in Tally.seen() if p != "no attack"]
+                tried.sort()
+                let want = expected.clone()
+                want.sort()
+                assert tried == want
+            }
+        }
     }
 }

@@ -331,3 +331,115 @@ test "a file moved into place isn't taken for a folder that could come back" {
         assert r.problem is .Some(.NothingToAttack { .. })
     }
 }
+
+/// Cuts the power as `cut` says and gives the report's words for it, and the cuts that would come next.
+priv fn cut_once(cut: str) -> (str, Vec<str>) needs { Plot, std.sim.Disk } {
+    Plot.begin(if cut.is_empty() { [] } else { [Strike { at: 1, attack: .Cut, fault: cut.clone() }] }, 100)
+    crip.power_cut()
+    let c = Plot.calls()[0]
+    (c.note.clone(), c.moves.cuts.clone())
+}
+
+test "a power cut can take many files, and part of a large one" {
+    provide { Plot.Live } {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            for i in 10..40u64 { put("/f$i", .Truncate, "text", false)? }
+            assert cut_once("lost").0 == "/f10 is gone, /f11 is gone, /f12 is gone, /f13 is gone, and 26 more files"
+        }
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/d")?
+            put("/d/a", .Truncate, "old!", true)?
+            flush_folder()?
+            put("/d/a", .Append, std.text.repeat("x", 40_000), false)?
+            // The disk asks about each 512 bytes, and this one loses the first of them.
+            assert cut_once("gap3@2").0 == "/d/a is part old, part new"
+            assert std.sys.Fs.read("/d/a")?.len() == 40_004
+        }
+    }
+}
+
+test "files and folders removed but not flushed can come back" {
+    provide { Plot.Live, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        put("/d/a", .Truncate, "old!", true)?
+        for cut in ["lost", ""] {
+            flush_folder()?
+            std.sys.Fs.remove("/d/a")?
+            let (note, next) = cut_once(cut)
+            assert note == (if cut == "lost" { "/d/a is back" } else { "nothing was lost" })
+            assert text_of("/d/a") == (if cut == "lost" { "old!" } else { "" })
+            assert next == (if cut == "lost" { ["keep2"] } else { ["lose2", "lost"] })
+        }
+        for i in 1..7u64 { std.sys.Fs.make_dir_all("/d/e$i")? }
+        flush_folder()?
+        for i in 1..7u64 { std.sys.Fs.remove_tree("/d/e$i")? }
+        let note = cut_once("lost").0
+        assert note.count(" is back") == 4 && note.ends_with(" is back, and 2 more folders")
+    }
+}
+
+test "a lost folder change isn't followed by cuts that tear a file" {
+    provide { Plot.Live, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        put("/d/a", .Truncate, "old!", true)?
+        put("/d/b", .Truncate, "new!", true)?
+        flush_folder()?
+        std.sys.Fs.rename("/d/b", "/d/a")?
+        let (note, next) = cut_once("lose2")
+        assert note.contains("/d/a is as it was before") && next.is_empty()
+    }
+}
+
+test "a folder may come back only after a call that really took it away" {
+    provide { Plot.Live } {
+        let remove = Moves { refuse: ["EIO"], lie: ["EIO"] }
+        let cases: Vec<(str, Vec<str>, bool)> = [
+            ("", ["Fs.remove(/d/e)"], true),
+            ("1:lie:EIO", ["Fs.remove(/d/e)"], true),
+            ("1:refuse:EIO", ["Fs.remove(/d/e)"], false),
+            ("1:outage:EIO", ["Fs.stat(/d)", "Fs.remove(/d/e)"], false),
+            ("", ["Fs.remove(/d/e)", "restart"], false),
+            ("", ["Fs.list(/d/e)"], false),
+            // What was ever opened by that name was a file, brackets and all.
+            ("", ["Fs.open(/d/e (1))", "Fs.remove(/d/e (1))"], false),
+            ("", ["Fs.open(/d/e (1))", "Fs.remove(/d/e (2))"], true),
+        ]
+        for (plan, ops, taken) in cases {
+            Plot.begin(parse_plan(plan) ?? [], 100)
+            for op in ops { if op == "restart" { Plot.restart() } else { let _ = Plot.order(op, remove) } }
+            assert took_away(Plot.calls()) == taken
+        }
+    }
+}
+
+test "the parts of a file worth keeping are its first bytes, its length, and all but its first sector" {
+    let old = raw("old!")
+    let long = raw(std.text.repeat("x", 600))
+    let longer = raw("${std.text.repeat("x", 600)}${std.text.repeat("y", 600)}")
+    let other = raw(std.text.repeat("z", 600))
+    let cases: Vec<(Vec<u8>, Vec<u8>, Vec<str>)> = [
+        (raw("longer"), raw("long"), []),
+        (old.clone(), raw("old!a"), ["zero5"]),
+        (old.clone(), raw("old!ab"), ["tear5@1", "zero5"]),
+        (old.clone(), raw("new!"), ["tear5@1", "tear5@2", "tear5@3"]),
+        ([], raw(std.text.repeat("x", 512)), ["tear5@1", "tear5@256", "tear5@511", "zero5"]),
+        ([], raw(std.text.repeat("x", 513)), ["tear5@1", "tear5@256", "tear5@512", "zero5", "gap5@1"]),
+        (long.clone(), other, ["tear5@1", "tear5@300", "tear5@599", "gap5@1"]),
+        (long, longer, ["tear5@1", "tear5@300", "tear5@599", "zero5", "gap5@2"]),
+    ]
+    for (was, now, parts) in cases { assert parts_of(5, was, now) == parts }
+}
+
+test "the report says what became of each file" {
+    let cases: Vec<(Option<str>, Option<str>, Option<str>, str)> = [
+        (.None, .Some("old!"), .Some("old!"), "/a is back"),
+        (.Some("new!"), .None, .None, "/a is gone"),
+        (.Some("new!"), .Some("old!"), .Some(""), "/a is empty"),
+        (.Some("new!"), .Some("old!"), .Some("old!"), "/a is as it was before"),
+        (.Some("new!"), .Some("old!"), .Some("n"), "/a has its first 1 of 4 bytes"),
+        (.Some("new!"), .Some("old!"), .Some("ne\u{0}\u{0}"), "/a has zeros after its first 2 bytes"),
+        (.Some("new!"), .Some("old!"), .Some("ne\u{0}!"), "/a is part old, part new"),
+    ]
+    for (was, flushed, now, said) in cases { assert fate("/a", bytes_of(was), bytes_of(flushed), bytes_of(now)) == said }
+}
+priv fn bytes_of(text: Option<str>) -> Option<Vec<u8>> { match text { .Some(s) => .Some(raw(s)), .None => .None } }

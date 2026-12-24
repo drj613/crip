@@ -91,6 +91,73 @@ test "a batch can stop halfway, and a statement's reply can be lost" {
     }
 }
 
+priv fn insert(tx: sql.TxScope) -> str needs { sql.Db } {
+    match try sql.Db.run(tx, .Exec, "INSERT INTO a\n  VALUES (1)", [], 0) { .Ok(_) => "ok", .Err(.Connection) => "Connection", .Err(.Busy) => "Busy", .Err(.Timeout) => "Timeout", .Err(_) => "other" }
+}
+
+test "outside a transaction, a call works again after one that failed" {
+    provide { crip.Plot.Live } {
+        for fault in ["Connection", "Busy", "Timeout"] {
+            crip.Plot.begin([.{ at: 2, attack: .Refuse, fault: fault.clone() }], 100)
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+                sql.exec_script("CREATE TABLE a(n INTEGER)")?
+                assert [insert(.Auto) for _ in 0..2u64] == [fault.clone(), "ok"]
+                assert rows() == 1
+                assert crip.Plot.calls()[1].op == "Db.run(INSERT INTO a VALUES (1))"
+            }
+        }
+    }
+}
+
+test "a transaction goes on after an attack that didn't end it" {
+    provide { crip.Plot.Live } {
+        crip.Plot.begin([.{ at: 3, attack: .Refuse, fault: "Busy" }], 100)
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+            sql.exec_script("CREATE TABLE a(n INTEGER)")?
+            let id = sql.Db.begin(.Deferred)?
+            assert [insert(.In(id)) for _ in 0..2u64] == ["Busy", "ok"]
+            sql.Db.commit(id)?
+            assert rows() == 1
+            // Losing the connection undoes a statement in a transaction, so a lie about one is no different.
+            assert [c.moves.lie.len() for c in crip.Plot.calls()] == [1, 0, 0, 0, 2, 0]
+        }
+    }
+}
+
+test "a batch that stops halfway keeps half of it, whatever its size" {
+    provide { crip.Plot.Live } {
+        // One statement has no half, and an empty batch does nothing that could be lost.
+        for (size, faults) in [(0u64, 0u64), (1, 2), (2, 3), (4, 3), (5, 3)] {
+            crip.Plot.begin([.{ at: 2, attack: .Lie, fault: "Busy" }], 100)
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+                sql.exec_script("CREATE TABLE a(n INTEGER)")?
+                let ops = [sql.BatchOp { kind: .Exec, sql: "INSERT INTO a VALUES (1)", params: [] } for _ in 0..size]
+                let failed = (try sql.Db.run_batch(.Auto, ops)) is .Err(_)
+                assert failed == (size > 1)
+                assert rows() == (if failed { size / 2 } else { size }).to_i64()
+                assert crip.Plot.calls()[1].moves.lie.len() == faults
+            }
+        }
+    }
+}
+
+test "a long statement is known by its start" {
+    provide { crip.Plot.Live, std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+        let cases: Vec<(str, str)> = [
+            // 48 characters, then 49.
+            ("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", "SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"),
+            ("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", "SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..."),
+            // The cut would fall inside the last letter, so it is kept whole.
+            ("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaébbbb'", "SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé..."),
+        ]
+        for (statement, name) in cases {
+            crip.Plot.begin([], 100)
+            let _ = sql.Db.run(.Auto, .Query, statement, [], 0)?
+            assert crip.Plot.calls()[0].op == "Db.run($name)"
+        }
+    }
+}
+
 // ---- A card charged over HTTP ----
 
 priv fn paid() -> Option<str> needs { http.ClientStubCtrl } {
@@ -231,5 +298,47 @@ test "one request of several can fail alone, unsent or with its reply lost" {
                 assert http.ClientStubCtrl.request_count() == sent
             }
         }
+    }
+}
+
+test "a reply that broke off stays broken until it is closed" {
+    provide { crip.Plot.Live } {
+        for fault in ["BodyRead", "Timeout"] {
+            crip.Plot.begin([.{ at: 2, attack: .Refuse, fault: fault.clone() }], 100)
+            provide { http.Client.Stub(.empty()), foe.Client } {
+                http.ClientStubCtrl.on_get("/list", 200, "one two")
+                for broken in [true, false] {
+                    let (_, _, body) = http.OpenedResponse.into_parts(move http.Client.open(http.ClientRequest.get("https://x.test/list"))?)
+                    for _ in 0..2u64 {
+                        let said = match try http.Client.read_body(mut body, 99) {
+                            .Ok(_) => "",
+                            .Err(.Request { kind, .. }) => if kind is .BodyRead { .. } { "BodyRead" } else if kind is .Timeout { .. } { "Timeout" } else { "other" },
+                            .Err(_) => "other",
+                        }
+                        assert if broken { said == fault } else { said.is_empty() }
+                    }
+                    http.Client.close_body(move body)?
+                }
+            }
+        }
+    }
+}
+
+test "only a request that changes something can lose its reply" {
+    provide { crip.Plot.Live, http.Client.Stub(.empty()), foe.Client } {
+        crip.Plot.begin([], 100)
+        let url = "https://x.test/a"
+        for req in [http.ClientRequest.get(url), http.ClientRequest.head(url), http.ClientRequest.post(url), http.ClientRequest.delete(url)] {
+            match try http.Client.open(req) { .Ok(r) => { let (_, _, body) = http.OpenedResponse.into_parts(move r); let _: Option<()> = try http.Client.close_body(move body) }, .Err(_) => {} }
+        }
+        assert http.Client.execute_all([], 0).is_empty()
+        let asked = [(c.op.clone(), c.moves.refuse.len(), c.moves.lie.len()) for c in crip.Plot.calls() if c.op != "Client.close_body"]
+        assert asked == [
+            ("Client.open(Get $url)", 2, 0),
+            ("Client.open(Head $url)", 2, 0),
+            ("Client.open(Post $url)", 2, 2),
+            ("Client.open(Delete $url)", 2, 2),
+            ("Client.execute_all(0 requests)", 0, 0),
+        ]
     }
 }

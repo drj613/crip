@@ -396,6 +396,45 @@ test "text can be garbled, an opened file is never lied about, and a close is ne
     }
 }
 
+test "a short read of an open file is one byte, and reading a file as text can fail any way a read can" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.write("/f", raw("hello"))?
+        let fd = std.sys.Fs.open("/f", .Read)?
+        defer fs_close(move fd)
+        let got = std.bytes.Bytes.new()
+        Plot.begin(one(1, .Twist, "short"), 100)
+        assert std.sys.Fs.read_some_max(fd, mut got, 4)? == 1
+        assert std.sys.Fs.read_some_max(fd, mut got, 4)? == 4
+        assert got.to_str()? == "hello"
+        let cases: Vec<(str, str)> = [("NotFound", "No such file or directory"), ("Denied", "Permission denied"), ("EIO", "Input/output error"), ("Malformed", "garbled")]
+        for (fault, expected) in cases {
+            Plot.begin(one(1, .Refuse, fault), 100)
+            let said = try { std.sys.Fs.read_text("/f")? } catch { std.sys.IoError { kind, path } => "$path: $kind", std.Malformed { .. } => "garbled" }
+            assert said == (if fault == "Malformed" { expected.clone() } else { "/f: $expected" })
+        }
+    }
+}
+
+test "a failed flush loses what was written to its own file, and only when the disk failed" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        // Flushes `/a`, whose flush fails, then `/b` and `/a` again.
+        let cases: Vec<(str, Vec<bool>)> = [("EIO", [false, false, true]), ("ENOSPC", [false, false, false])]
+        for (fault, lost) in cases {
+            let a = std.sys.Fs.open("/a", .Truncate)?
+            defer fs_close(move a)
+            let b = std.sys.Fs.open("/b", .Truncate)?
+            defer fs_close(move b)
+            Plot.begin(one(3, .Refuse, fault), 100)
+            std.sys.Fs.write_all(a, raw("a"))?
+            std.sys.Fs.write_all(b, raw("b"))?
+            assert (try std.sys.Fs.sync(a, .Stable)) is .Err(_)
+            std.sys.Fs.sync(b, .Stable)?
+            std.sys.Fs.sync(a, .Stable)?
+            assert [c.note.contains("saved nothing") for c in Plot.calls()[2..]] == lost
+        }
+    }
+}
+
 // --- Net
 
 priv fn net_close(move fd: std.os.Fd) needs { std.sys.Net } { let _: Option<()> = try std.sys.Net.close(move fd) }
@@ -451,6 +490,79 @@ test "a connection that is gone stays gone until its socket is closed" {
         std.sys.Net.send(client, raw("!"))?
         Plot.truce()
         assert std.sys.Net.recv_upto(server, mut got, 9)? == 6
+    }
+}
+
+test "a connection that was reset stays dead, and the other end's isn't" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let (client, server) = dial()?
+        defer net_close(move client)
+        defer net_close(move server)
+        let got = std.bytes.Bytes.new()
+        std.sys.Net.send(client, raw("hello"))?
+        std.sys.Net.send(server, raw("hey"))?
+        Plot.begin(one(1, .Refuse, "ECONNRESET"), 100)
+        assert why(try { let _ = std.sys.Net.recv_upto(server, mut got, 9)?; .Ok(()) } catch { e => .Err(e) }) == "Connection reset by peer"
+        assert std.sys.Net.readable(server)? == 0 && std.sys.Net.readable(client)? == 3
+        assert std.sys.Net.recv_upto(server, mut got, 9)? == 0
+        assert why(try std.sys.Net.send(server, raw("x"))) == "Broken pipe"
+        // A program that starts again dials again.
+        Plot.restart()
+        assert std.sys.Net.readable(server)? == 5
+    }
+}
+
+test "a socket number used again is a new connection" {
+    provide { Plot.Live } {
+        let fd = std.os.from_raw(3)
+        for (fault, attack) in [("closed", Attack.Twist), ("ECONNRESET", .Refuse), ("short", .Twist)] {
+            let gone = fault != "short"
+            Plot.begin(one(1, attack, fault), 100)
+            assert crip.internal.recv_order(fd, 9) != .Pass
+            assert crip.internal.net_readable(fd, 5) == (if gone { 0 } else { 5 })
+            assert crip.internal.recv_order(fd, 9) == (if gone { .Twist { twist: 1 } } else { .Pass })
+            let _ = Plot.order("Net.close(3)", Moves {})
+            assert crip.internal.net_readable(fd, 5) == 5
+            assert crip.internal.recv_order(fd, 9) == .Pass
+        }
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+test "sending or reading nothing can't fail, and one byte can't be sent short" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let (client, server) = dial()?
+        defer net_close(move client)
+        defer net_close(move server)
+        let got = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.from_vec(raw("abc"))
+        Plot.begin([], 100)
+        std.sys.Net.send(client, [])?
+        assert std.sys.Net.send_from(client, tx, 3)? == 0
+        assert std.sys.Net.recv_upto(server, mut got, 0)? == 0
+        assert std.sys.Net.send_from(client, tx, 2)? == 1
+        assert std.sys.Net.send_from(client, tx, 1)? == 2
+        assert [(c.moves.refuse.len(), c.moves.lie.len(), c.moves.twist.len()) for c in Plot.calls()] == [(0, 0, 0), (0, 0, 0), (0, 0, 0), (2, 0, 0), (2, 0, 1)]
+        // A short send of two pieces takes one byte from the first that has any.
+        for (a, b, sent) in [("ab", "cd", "a"), ("", "cd", "c")] {
+            assert std.sys.Net.recv_upto(server, mut got, 9)? > 0
+            got.clear()
+            Plot.begin(one(1, .Twist, "short"), 100)
+            assert std.sys.Net.send_vectored2(client, raw(a), raw(b))? == 1
+            assert std.sys.Net.recv_upto(server, mut got, 9)? == 1 && got.to_str()? == sent
+            std.sys.Net.send(client, raw("!"))?
+        }
+    }
+}
+
+test "a datagram can have no route, and a group can be impossible to join" {
+    provide { Plot.Live, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close(move fd)
+        Plot.begin(one(1, .Refuse, "ENETUNREACH"), 100)
+        assert why(try { let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(9), raw("abc"))?; .Ok(()) } catch { e => .Err(e) }) == "Network is unreachable"
+        Plot.begin(one(1, .Refuse, "EADDRNOTAVAIL"), 100)
+        assert why(try std.sys.Net.join_multicast_v4(fd, std.sys.Ipv4Addr { addr: 0xE000_00FB }, std.sys.Ipv4Addr { addr: 0 })) == "Cannot assign requested address"
     }
 }
 
@@ -519,6 +631,9 @@ test "standard input comes up short, and once ended stays ended" {
         assert std.sys.Stdio.read_in(mut got)? == 0
         assert std.sys.Stdio.read_in_max(mut got, 9)? == 0
         assert got.to_str()? == "hello"
+        Plot.begin(one(1, .Twist, "closed"), 100)
+        assert std.sys.Stdio.read_in_max(mut got, 9)? == 0
+        assert std.sys.Stdio.read_in(mut got)? == 0
     }
 }
 

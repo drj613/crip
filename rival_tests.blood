@@ -1,0 +1,137 @@
+namespace crip
+
+// ---- Values that can't be copied ----
+
+pub linear struct Key { id: u64 }
+
+/// `Key` can't be dropped or copied, wherever in a type it sits.
+@derive(Rival)
+pub shareable service Locks {
+    fn pair() -> (u64, Key) fails { Missing }
+    fn plain_pair() -> (u64, str) fails { Missing }
+    fn maybe() -> Option<Key> fails { Missing }
+    fn turn(move key: (u64, Key))
+    fn look(key: Key)
+    fn hand(move id: (u64, str))
+}
+
+priv layer Locks.Fake: Locks {
+    fn pair() -> (u64, Key) { (1, Key { id: 4 }) }
+    fn plain_pair() -> (u64, str) { (1, "one") }
+    fn maybe() -> Option<Key> { .None }
+    fn turn(move key: (u64, Key)) { let (_, k) = move key; spend(move k) }
+    fn look(_key: Key) {}
+    fn hand(move _id: (u64, str)) {}
+}
+
+priv fn spend(move k: Key) { let Key { .. } = move k }
+
+test "a call that takes or answers something that can't be copied is never repeated, dropped or lied about" {
+    provide { Plot.Live, Locks.Fake, Locks.Rival } {
+        Plot.begin([], 100)
+        let (_, first) = Locks.pair()?
+        Locks.look(first)
+        spend(move first)
+        let _ = Locks.plain_pair()?
+        match Locks.maybe()? { .Some(k) => spend(move k), .None => {} }
+        Locks.turn(move (2, Key { id: 4 }))
+        Locks.hand(move (3, "three"))
+        let can = [(c.op.clone(), !c.moves.lie.is_empty(), c.moves.repeat, c.moves.drop) for c in Plot.calls()]
+        assert can == [
+            ("Locks.pair", false, false, false),
+            ("Locks.look", false, true, true),
+            ("Locks.plain_pair", true, true, false),
+            ("Locks.maybe", false, false, false),
+            ("Locks.turn", false, false, false),
+            ("Locks.hand", false, true, true),
+        ]
+    }
+}
+
+// ---- What goes in an error's fields ----
+
+pub struct Place { line: u32, name: str }
+pub struct Full { ok: bool, nothing: (), at: Place, size: u64, path: str, ratio: f64, flag: bool, body: str }
+
+@derive(Rival)
+pub shareable service Shelf {
+    fn put(path: str, size: u64, ratio: u64, flag: bool, move body: str) fails { Full }
+}
+priv layer Shelf.Fake: Shelf {
+    fn put(_path: str, _size: u64, _ratio: u64, _flag: bool, move _body: str) {}
+}
+
+test "an error's field is the argument of the same name and type, and otherwise empty" {
+    provide { Plot.Live, Shelf.Fake, Shelf.Rival } {
+        Plot.begin([Strike { at: 1, attack: .Refuse, fault: "Full" }], 100)
+        let said = try { Shelf.put("/a", 9, 4, true, move "text")?; "worked" } catch {
+            // `ratio` is another type here, and `body` was given away with the call.
+            Full { ok, at, size, path, ratio, flag, body, .. } => "$ok ${at.line} '${at.name}' $size $path ${ratio == 0.0} $flag '$body'",
+        }
+        assert said == "false 0 '' 9 /a true true ''"
+    }
+}
+
+// ---- What the derive refuses ----
+
+priv fn def(id: u64) -> std.meta.Def { std.meta.Def { id } }
+priv fn ty(id: u64) -> std.meta.Ty { std.meta.Ty { id } }
+
+priv fn info(name: str, shape: std.meta.DefShape) -> std.meta.DefInfo {
+    let path = if shape is .Other && name != "Bad" && name != "Inner" { "crip.$name" } else { "app.$name" }
+    std.meta.DefInfo { name: name.clone(), has_origin: false, shape: shape.clone(), path, generic_path: "", type_args: [] }
+}
+
+priv fn field(name: str, of: u64) -> std.meta.Field {
+    std.meta.Field { name: name.clone(), ty: ty(of), born: name.clone(), attrs: [], refined: .None }
+}
+
+/// What the derive says about `Target` when it is `target`, and `Bad` and `Inner` are the two types it uses.
+/// A field's type is its place in `types`: unit, a slice, or `Inner`.
+priv fn refusal(target: std.meta.DefShape, bad: std.meta.DefShape, inner: std.meta.DefShape) -> (str, str) {
+    let types: Vec<std.meta.TyNode> = [
+        .Unit,
+        .Slice { elem: ty(0) },
+        .Named { def: def(3), args: [] },
+    ]
+    let schema = std.meta.Schema {
+        target: def(0),
+        trait_def: def(1),
+        defs: [
+            info("Target", target), info("Rival", .Trait { fns: [] }), info("Bad", bad), info("Inner", inner),
+            info("Plot", .Other), info("Order", .Other), info("internal.order", .Other),
+        ],
+        def_attrs: [[], [], [], [], [], [], []],
+        types,
+        implemented: [],
+        uses: [def(4), def(5), def(6)],
+    }
+    match derive_rival(schema) {
+        std.meta.DerivePlan.Refuse { field, reason } => (field.clone(), reason.clone()),
+        _ => ("", "derived"),
+    }
+}
+
+priv fn struct_of(fields: Vec<std.meta.Field>) -> std.meta.DefShape { .Struct { linear: false, fields: fields.clone() } }
+
+/// A service whose one operation, `go`, can fail with `Bad`.
+priv fn can_fail() -> std.meta.DefShape {
+    let sig = std.meta.FnSig { name: "go", params: [], return_type: ty(0), fails: [def(2)], needs: [] }
+    .Service { ops: [std.meta.OpSig { sig, suspends: false, attrs: [], doc: "" }], mounts: [], attrs: [], doc: "" }
+}
+
+test "a type that can't have a rival says why, naming the operation" {
+    let empty: std.meta.DefShape = .Enum { linear: false, variants: [] }
+    let mounted: std.meta.DefShape = .Service { ops: [], mounts: [std.meta.Mount { name: "tasks", service: def(2), attrs: [] }], attrs: [], doc: "" }
+    let bare: std.meta.DefShape = .Service { ops: [], mounts: [], attrs: [], doc: "" }
+    assert refusal(struct_of([]), .Other, .Other) == ("", "`crip.Rival` derives on a `service`")
+    assert refusal(mounted, .Other, .Other) == ("tasks", "`crip.Rival` can't attack a mounted service; derive it on that service instead")
+    assert refusal(bare, .Other, .Other) == ("", "this service has no operations to attack")
+    assert refusal(can_fail(), .Other, .Other) == ("go", "`crip.Rival` can't build the error `app.Bad`")
+    assert refusal(can_fail(), struct_of([field("part", 1)]), .Other) == ("go", "`crip.Rival` can't build the error field `part`")
+    assert refusal(can_fail(), struct_of([field("part", 2)]), .Other) == ("go", "`crip.Rival` can't build the error field `part` (`app.Inner`)")
+    assert refusal(can_fail(), struct_of([field("part", 2)]), empty) == ("go", "the error field `part` has no value to build")
+    // `Inner` holds itself, so it would never end.
+    assert refusal(can_fail(), struct_of([field("part", 2)]), struct_of([field("again", 2)])) == ("go", "the error field `again` nests too deeply for `crip.Rival` to build")
+    assert refusal(can_fail(), struct_of([field("part", 2)]), struct_of([field("end", 0)])) == ("", "derived")
+}
