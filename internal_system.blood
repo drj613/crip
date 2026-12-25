@@ -157,9 +157,13 @@ pub fn crip.internal.run_order(cmd: std.sys.Command) -> Order needs { Plot } {
     })
 }
 /// `Process.run_status(git) status`: the program, and its first argument that reads as a subcommand.
-/// The other arguments can hold secrets, or temporary paths that differ from run to run.
+/// The other arguments can hold secrets, or temporary paths that differ from run to run. So can a word
+/// right after an option, as in `--password hunter`, unless the option is one like `--no-pager`.
 priv fn run_label(program: str, cmd: std.sys.Command) -> str {
-    for arg in cmd.args { if is_word(arg) { return "$program $arg" } }
+    for i in 0..cmd.args.len() {
+        let value = i > 0 && cmd.args[i - 1].starts_with("-") && !cmd.args[i - 1].starts_with("--no-")
+        if is_word(cmd.args[i]) && !value { return "$program ${cmd.args[i]}" }
+    }
     program.clone()
 }
 /// Whether `arg` is a few small letters, with `-` or `_` between them.

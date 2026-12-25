@@ -122,6 +122,19 @@ test "a call names the program's subcommand, and a program that ran is still the
     }
 }
 
+test "a word after an option isn't shown, as it can be a secret" {
+    provide { Plot.Live, Host, Foe.Process } {
+        let cases: Vec<(Vec<str>, str)> = [(["--password", "hunter"], "Process.run_status(tool)"), (["-p", "hunter", "login"], "Process.run_status(tool) login")]
+        for (args, want) in cases {
+            Plot.begin([], 100)
+            let cmd = std.sys.command("tool")
+            cmd.args = args.clone()
+            let _ = std.sys.Process.run_status(cmd)?
+            assert [c.op.clone() for c in Plot.calls()] == [want.clone()]
+        }
+    }
+}
+
 test "a program that ran can lose its output, and its time limit if it has one" {
     provide { Plot.Live, Host, Foe.Process } {
         let cmd = std.sys.command("git")
