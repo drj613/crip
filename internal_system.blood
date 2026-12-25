@@ -239,7 +239,16 @@ pub fn crip.internal.leave_tree(path: str, keep: u64) needs { Plot, std.sys.Fs }
         // This removes a link and not what it points to.
         if i + 1 != keep { std.sys.Fs.remove_tree(std.path.join_in(std.path.host_flavor(), path, names[i])) ?? () }
     }
-    Plot.note(if keep == 0 { "only the empty folder was left" } else { "only ${steady_name(names[keep - 1])} was left in it" }, [])
+    // Some things may refuse to go, or have names that `inside` can't tell.
+    let rest = match (try std.sys.Fs.list_lossless(path)) {
+        .Ok(l) => { let all = [e.name.clone() for e in l.entries]; for _ in l.invalid { all.push("a name that isn't text") }; all },
+        .Err(_) => inside(path),
+    }
+    Plot.note(match rest.len() {
+        0 => "only the empty folder was left",
+        1 => "only ${steady_name(rest[0])} was left in it",
+        n => "$n things were left in it",
+    }, [])
 }
 
 /// The names in the folder at `path`, files first, as one of those often says that the rest is there. Empty

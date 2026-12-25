@@ -305,6 +305,19 @@ priv fn every_fs_call() needs { std.sys.Fs } {
     let _: Option<()> = try std.sys.Fs.remove_tree("/d")
 }
 
+/// What the calls so far can do that `KNOWN` doesn't list, as in `Fs.stat:EIO`.
+priv fn unlisted() -> Vec<str> needs { Plot } {
+    let out: Vec<str> = []
+    for c in Plot.calls() {
+        let call: str = c.op.split("(")[0].clone()
+        for list in [c.moves.refuse.clone(), c.moves.lie.clone(), c.moves.spared.clone()] {
+            for name in list { if !is_known(call, name, false, false, []) { out.push("$call:$name") } }
+        }
+        for name in c.moves.twist { if !is_known(call, name, false, true, []) { out.push("$call:$name") } }
+    }
+    out
+}
+
 test "every attack on every file call can be carried out" {
     provide { Plot.Live } {
         let r = crip.assault("files", .{}) {
@@ -315,13 +328,7 @@ test "every attack on every file call can be carried out" {
         assert (r.calls, r.attacks) == (48, 150)
         // Each could also be named in the list of a scene that makes no such call.
         provide { std.sys.MemFs, Foe.Fs } { Plot.begin([], 100); every_fs_call() }
-        for c in Plot.calls() {
-            let call: str = c.op.split("(")[0].clone()
-            for name in c.moves.refuse { assert is_known(call, name, false, false, []) }
-            for name in c.moves.lie { assert is_known(call, name, false, false, []) }
-            for name in c.moves.spared { assert is_known(call, name, false, false, []) }
-            for name in c.moves.twist { assert is_known(call, name, false, true, []) }
-        }
+        assert unlisted() == []
     }
 }
 
@@ -450,6 +457,48 @@ test "removing a folder partway never follows a link or touches anything outside
             let c = Plot.calls()[0]
             assert (path.clone(), c.moves.left, c.hit.is_some()) == (path.clone(), 0, false)
         }
+    }
+}
+
+/// Can't remove `stuck`, and says that a name in the folder isn't text.
+priv layer Stubborn: std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/stuck") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        let l = std.sys.Fs.list_lossless(dir)?
+        std.os.DirListing { entries: l.entries.clone(), invalid: [[255]] }
+    }
+    ..
+}
+
+test "the note about a folder removed partway says what is really left" {
+    provide { Plot.Live, std.sys.MemFs, Stubborn, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/a", raw("x"))?
+        Plot.begin(one(1, .Crash, "left0"), 100)
+        assert (try std.sys.Fs.remove_tree("/d")) is .Err(_)
+        assert Plot.calls()[0].note == "only a name that isn't text was left in it"
+        Plot.truce()
+        std.sys.Fs.write("/d/a", raw("x"))?
+        std.sys.Fs.write("/d/stuck", raw("x"))?
+        Plot.begin(one(1, .Crash, "left0"), 100)
+        assert (try std.sys.Fs.remove_tree("/d")) is .Err(_)
+        assert Plot.calls()[0].note == "2 things were left in it"
+    }
+}
+
+test "one entry leaves out a folder that was made but reported failed" {
+    provide { Plot.Live } {
+        let r = crip.assault("make", .{ honest: ["Fs.make_dir_all:EIO"] }) {
+            provide { std.sys.MemFs, Foe.Fs } {
+                let said = try std.sys.Fs.make_dir_all("/d")
+                Plot.truce()
+                if said is .Err(_) && (std.sys.Fs.exists("/d") ?? false) { .Some("made, but said it failed") } else { .None }
+            }
+        }
+        r.assert_survived()
     }
 }
 
@@ -865,6 +914,7 @@ test "every attack on a dialled exchange can be carried out" {
         }
         r.assert_survived()
         assert (r.calls, r.attacks) == (10, 18)
+        assert unlisted() == []
     }
 }
 
@@ -1006,6 +1056,48 @@ test "logging can be switched and a span can go unrecorded" {
     }
 }
 
+test "a shared list knows what the other ready-made rivals do" {
+    provide { Plot.Live, std.sys.Env.Test, Host, Foe.Env, Foe.Process } {
+        Plot.begin([], 100)
+        let _ = std.sys.Env.var("HOME")
+        let cmd = std.sys.command("git")
+        cmd.timeout_ns = 5
+        for _ in 0..2 { let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd) }
+        let _: Option<str> = try std.sys.Process.self_path()
+        assert (Plot.calls().len(), unlisted()) == (4, [])
+    }
+    provide { Plot.Live, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Clock.Test, std.Log.Null, Foe.Random, Foe.Dns, Foe.TlsRoots, Foe.Clock, Foe.Log } {
+        Plot.begin([], 100)
+        let _: Option<Vec<u8>> = try std.sys.Random.bytes(4)
+        let _: Option<Vec<str>> = try std.sys.Dns.resolve("a.test")
+        let _ = try std.sys.TlsRoots.system_roots()
+        let _ = (std.sys.Clock.now(), std.sys.Clock.wall())
+        std.sys.Clock.sleep(std.time.Duration { ns: 5 })
+        let _ = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: 0 })
+        let _ = std.Log.enabled(.Info, "db")
+        match std.Log.begin_span(.Info, "db", .None, "query", []) { .Some(o) => std.Log.end_span(move o, .Ok, []), .None => {} }
+        assert (Plot.calls().len(), unlisted()) == (9, [])
+    }
+    provide { Plot.Live, std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Signals.Test, Foe.Stdio, Foe.Poll, Foe.Signals } {
+        let got = std.bytes.Bytes.new()
+        Plot.begin([], 100)
+        let _: Option<u64> = try std.sys.Stdio.read_in(mut got)
+        let _: Option<u64> = try std.sys.Stdio.read_in_max(mut got, 9)
+        let _: Option<()> = try std.sys.Stdio.write_out(raw("a"))
+        let _: Option<()> = try std.sys.Stdio.write_err_bytes(raw("a"))
+        let _ = std.sys.Stdio.is_tty(1)
+        let p = std.sys.Poll.open()?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.register(mut p, 3, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(0))?
+        std.sys.Poll.close(mut p)?
+        let w = std.sys.Signals.open([.Int])?
+        let _: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(w)
+        std.sys.Signals.close(move w)?
+        assert (Plot.calls().len(), unlisted()) == (12, [])
+    }
+}
+
 // --- Unix and Tty
 
 /// Hands out descriptors that name nothing, which is all a rival needs.
@@ -1029,6 +1121,7 @@ test "a local socket can be taken, missing, off limits or unattended" {
         Plot.begin([], 100)
         assert opened(try std.sys.Unix.connect("/s")) == "ok"
         assert offers() == ["Unix.connect(/s): NotFound,Denied,ECONNREFUSED /  /  / false"]
+        assert unlisted() == []
         Plot.begin(one(1, .Refuse, "ECONNREFUSED"), 100)
         assert opened(try std.sys.Unix.connect("/s")) == "/s: Connection refused"
         Plot.begin(one(1, .Refuse, "EADDRINUSE"), 100)
@@ -1061,7 +1154,9 @@ test "a terminal can have no width, or not be a terminal" {
         Plot.begin(one(1, .Refuse, "ENOTTY"), 100)
         assert (try std.sys.Tty.raw_mode(fd)) is .Err(_)
         Plot.begin([], 100)
+        let _: Option<std.sys.Winsize> = try std.sys.Tty.winsize(fd)
         if (try std.sys.Tty.raw_mode(fd)) is .Ok(mode) { assert why(try std.sys.Tty.restore(fd, mode)) == "ok" } else { assert false }
+        assert unlisted() == []
         let _ = std.os.into_raw(move fd)
     }
 }
@@ -1132,6 +1227,12 @@ test "only the numbers in names that Blood makes up are left out" {
         assert steady(path) == shown
         assert label("Fs.read", path) == "Fs.read($shown)"
         assert paths_in(label("Fs.rename", crip.internal.both(path, "/d/b"))) == [shown.clone(), "/d/b"]
+    }
+    provide { Plot.Live, std.sys.MemFs, Host, Foe.Fs, Foe.Process } {
+        Plot.begin([], 100)
+        let _: Option<str> = try std.sys.Fs.read_text("/d/.a.blood-tmp-71-3")
+        let _ = std.sys.Process.run_status(std.sys.command("/d/.a.blood-tmp-71-3"))?
+        assert [c.op.clone() for c in Plot.calls()] == ["Fs.read_text(/d/.a.blood-tmp-*)", "Process.run_status(/d/.a.blood-tmp-*)"]
     }
 }
 

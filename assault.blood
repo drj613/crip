@@ -274,6 +274,9 @@ priv fn missed(plan: Vec<Strike>, calls: Vec<Call>) -> Option<str> {
     for p in plan {
         if p.at > calls.len() { return .Some("there is no call ${p.at}: the run made ${count(calls.len(), "call")}") }
         let c = calls[p.at - 1]
+        if left_no(p.fault) is .Some(_) && c.moves.left > 0 && c.hit is .None {
+            return .Some("call ${p.at} is ${c.op}, which now has only ${count(c.moves.left, "way")} to be left partly done")
+        }
         if !(c.hit is .Some(hit) && hit == p) { return .Some("call ${p.at} is ${c.op}, which can't be attacked that way") }
     }
     .None

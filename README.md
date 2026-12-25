@@ -333,8 +333,9 @@ crip: withdraw: 2 calls, 4 attacks, 1 broke it
 really didn't.
 
 Scenes can share one list. An entry that no call in a scene fits is fine if crip's own rivals use it:
-`"Fs.stat:NotFound"` or `"Fs:NotFound"` in any scene, and just `"NotFound"` in one that uses `Fs`. For your
-own services crip can't tell an unused name from a typo, so that fails.
+`"Fs.stat:NotFound"` or `"Fs:NotFound"` in any scene, and just `"NotFound"` in one that uses `Fs`. One
+that names a file, such as `"Fs.stat(/b):NotFound"`, needs that very call. For your own services crip can't
+tell an unused name from a typo, so that fails.
 
 Blood stops a test after 30 seconds, and then there is no report. `depth: 2` on a scene with many calls
 can take longer: give `blood test` a `--timeout`, pick calls with `target`, or lower `max_runs`.
