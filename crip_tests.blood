@@ -833,16 +833,29 @@ test "different calls are noticed even when the attack still happens" {
 }
 
 test "plans round-trip through text, and nonsense is refused" {
-    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short", "1:crash+5:crash:half", "2:outage:Timeout", "2:outage:Timeout:3", "4:meanwhile"] {
+    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short", "1:crash+5:crash:half", "2:outage:Timeout", "2:outage:Timeout:3", "4:meanwhile", "3:crash:left0", "3:crash:left12"] {
         let .Some(plan) = parse_plan(text) else { assert false; return }
         assert plan_text(plan) == text
     }
-    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:half:x", "1:outage:Timeout:0", "1:outage:Timeout:x", "1:refuse:Timeout:2", "1:meanwhile:x", "5", "1:crash:half:2", "1:outage:Timeout:2:3"] {
+    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:left", "1:crash:leftover", "1:crash:left1:2", "1:crash:half:x", "1:outage:Timeout:0", "1:outage:Timeout:x", "1:refuse:Timeout:2", "1:meanwhile:x", "5", "1:crash:half:2", "1:outage:Timeout:2:3"] {
         assert parse_plan(text) is .None
     }
     provide { Plot.Live } {
         let r = assault("typo", .{ only: "1:lei:Timeout" }) { .None }
         assert r.problem is .Some(.BadReplay { .. }) && r.attacks == 0
+    }
+}
+
+test "a call can say how many ways a crash can leave it partly done" {
+    provide { Plot.Live } {
+        let r = assault("parts", .{ skip: ["refuse", "lie"] }) {
+            let got = Plot.order("Bin.empty", .{ refuse: ["Full"], lie: ["Full"], left: 2 })
+            Plot.restart()
+            if got is .Lie { fault } { .Some("part $fault") } else { .None }
+        }
+        // The crash before it, and the two partway, numbered on from the only lie.
+        assert r.attacks == 3 && [(plan_text(f.plan), f.rule.clone()) for f in r.findings] == [("1:crash:left0", "part 1"), ("1:crash:left1", "part 2")]
+        assert assault("gone", .{ only: "1:crash:left2" }) { let _ = Plot.order("Bin.empty", .{ refuse: ["Full"], left: 2 }); .None }.problem is .Some(.StaleReplay { .. })
     }
 }
 

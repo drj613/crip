@@ -30,7 +30,8 @@ pub enum Attack {
 
 /// Attack call number `at`, counting from 1. `fault` names the error to raise or the twist to use,
 /// as the call's [[Moves]] spell it (`Timeout`, `Error.Busy`, `unset`). It is empty for `Repeat` and
-/// `Meanwhile`, and for `Crash` unless the call gets `half` done first. For `Cut` it says what is lost.
+/// `Meanwhile`, and for `Crash` unless part of the call is done first: `half`, or `left2` for one that can
+/// [[Moves]] `left`. For `Cut` it says what is lost.
 @derive(Eq)
 pub struct Strike {
     pub at: u64,
@@ -55,6 +56,9 @@ pub struct Moves {
     pub repeat: bool = false,
     /// The error in `lie` that leaves the call half done, if one does, so that a crash can too.
     pub half: str = "",
+    /// How many states a crash partway through can leave behind, for a call that takes many things away one
+    /// by one: `crash:left0`, `crash:left1` and so on. Each arrives as a `Lie`, numbered on from those in `lie`.
+    pub left: u64 = 0,
     /// Whether the call answers nothing and has no errors, so that a crash can leave it out.
     pub drop: bool = false,
     /// Whether someone else can do their work first. [[Plot.Shared]] fills this in.
@@ -380,6 +384,8 @@ priv fn order_for(p: Strike, moves: Moves) -> Order fails { std.NotFound } {
         .Repeat => if moves.repeat { .Repeat } else { fail std.NotFound {} },
         .Crash => if p.fault == "half" {
             .Lie { fault: moves.lie.index_of(moves.half)? }
+        } else if left_no(p.fault) is .Some(n) {
+            if n < moves.left { .Lie { fault: moves.lie.len() + n } } else { fail std.NotFound {} }
         } else {
             match dead_order(moves) { .Pass => fail std.NotFound {}, o => o }
         },

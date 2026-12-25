@@ -223,6 +223,41 @@ priv fn paths_in(op: str) -> Vec<str> {
     named.split(ARROW)
 }
 
+/// Asks about removing a folder and all in it, which a crash can stop partway. The folder itself always goes
+/// last, so it is left with nothing in it, or with any one of the first few things that were.
+pub fn crip.internal.tree_order(path: str) -> Order needs { Plot, std.sys.Fs } {
+    let n = if Plot.truced() { 0 } else { inside(path).len() }
+    // With only one thing to remove, leaving it is the same as not having begun.
+    Plot.order(label("Fs.remove_tree", path), Moves { refuse: ["Denied"], lie: ["EIO"], left: if n < 2 { n } else { 1 + std.num.min(n, LEFT_TRIED) } })
+}
+priv const LEFT_TRIED: u64 = 8
+
+/// Removes all that is in the folder at `path` but thing number `keep`, counting from 1, or all of it for 0.
+pub fn crip.internal.leave_tree(path: str, keep: u64) needs { Plot, std.sys.Fs } {
+    let names = inside(path)
+    for i in 0..names.len() {
+        // This removes a link and not what it points to.
+        if i + 1 != keep { std.sys.Fs.remove_tree(std.path.join_in(std.path.host_flavor(), path, names[i])) ?? () }
+    }
+    Plot.note(if keep == 0 { "only the empty folder was left" } else { "only ${steady_name(names[keep - 1])} was left in it" }, [])
+}
+
+/// The names in the folder at `path`, files first, as one of those often says that the rest is there. Empty
+/// for a link, and for what `Fs.remove_tree` refuses to remove: `/`, `.` and `..`.
+priv fn inside(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let os = std.path.host_flavor()
+    if std.path.file_name_view_in(os, path) is .None { return [] }
+    // With a slash at its end, a link would answer for the folder it points to.
+    if !((try std.sys.Fs.stat(std.path.trim_dir_in(os, path))) is .Ok(s) && s.kind is .Dir) { return [] }
+    let all = std.sys.Fs.list(path) ?? []
+    let files = [e.name.clone() for e in all if !(e.kind is .Dir)]
+    let folders = [e.name.clone() for e in all if e.kind is .Dir]
+    files.sort()
+    folders.sort()
+    for f in folders { files.push(f.clone()) }
+    files
+}
+
 /// Renaming can cross from one disk to another only when the folder changes.
 pub fn crip.internal.rename_refusals(from: str, to: str) -> str {
     if folder(from) == folder(to) { "NotFound,Denied" } else { "NotFound,Denied,EXDEV" }

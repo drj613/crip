@@ -422,6 +422,9 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 - What can't be undone lasts: a reset connection stays dead until you close it, and lost time stays lost.
 - A failed write of a whole buffer (`Fs.write_all`, `Fs.write_at`, `Net.send`, `Stdio.write_out`) either
   wrote nothing (`refuse`) or left its first half behind (`lie`). A crash can do either too.
+- A crash can stop `Fs.remove_tree` partway. The folder itself goes last, so it is left with nothing in it
+  (`crash:left0`), or with one of the first eight things that were (`crash:left1` and on), files before
+  folders. Other leftovers aren't tried.
 - `repeat` is only for `Net.send_to`. Nothing else here happens twice by itself.
 - Short reads need a fake with `read_some_max` or `read_in_max`. `MemFs`, `SimFs` and `Stdio.Capture`
   have them.
@@ -534,9 +537,10 @@ errors left out of `refuse` this time, so that a `skip` naming one isn't called 
 error under `lie` only if the call can have happened anyway: a program that ran can't then be `NotFound`.
 When an answer can't change during a run, ask with `crip.Plot.order_once`.
 
-A crash or an outage arrives as `.Refuse`, so a rival needs nothing more for them. Two more moves make
-crashes truer: `half` names the lie that leaves the call half done, and `drop: true` lets a call with no
-answer and no errors be left out, which arrives as `.Drop`.
+A crash or an outage arrives as `.Refuse`, so a rival needs nothing more for them. Three more moves make
+crashes truer. `half` names the lie that leaves the call half done. `left: 3` offers three ways to leave it
+partly done, which arrive as `.Lie`, numbered on from those in `lie`. `drop: true` lets a call with no answer
+and no errors be left out, which arrives as `.Drop`.
 
 For slow networks and partitions, use Blood's own `SimNet`. It simulates the whole network, where crip
 attacks one call at a time. You can put a rival over it.

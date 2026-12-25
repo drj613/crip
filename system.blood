@@ -121,6 +121,7 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     crip.internal.rename_refusals, crip.internal.lock_refusals, crip.internal.open_refusals, crip.internal.read_order,
     crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed, crip.internal.new_seed,
     crip.internal.len, crip.internal.resolve_refusals, crip.internal.path_order, crip.internal.both,
+    crip.internal.tree_order, crip.internal.leave_tree,
 ])
 pub trait FsRival {}
 
@@ -141,6 +142,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
     let one = std.meta.uint_lit(mut b, 1)
     let read_text = call(mut b, svc, "read_text", "path")
     let text_there = there(mut b, svc, "path")
+    let remove_tree = call(mut b, svc, "remove_tree", "path")
     let read_short = call_with(mut b, svc, "read_some_max", "fd, mut into", one)
     let capped = quote { crip.internal.short($max) }
     let read_max_short = call_with(mut b, svc, "read_some_max", "_fd, mut _into", capped)
@@ -190,7 +192,17 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
         guard_with(mut b, svc, "Fs", "resolve", "path", "path", resolve_faults, ""),
         guard(mut b, svc, "Fs", "remove", "path", "path", "NotFound,Denied", "EIO"),
         guard(mut b, svc, "Fs", "remove_os", "path", "path:os", "NotFound,Denied", "EIO"),
-        guard(mut b, svc, "Fs", "remove_tree", "path", "path", "Denied", "EIO"),
+        body("remove_tree", quote {
+            match crip.internal.tree_order($path) {
+                crip.Order.Refuse { fault } => fail crip.internal.io_fault("Denied", fault, $path),
+                crip.Order.Lie { fault } => if fault == 0 {
+                    match $remove_tree? { _ => fail crip.internal.io_fault("EIO", 0, $path) }
+                } else {
+                    match crip.internal.leave_tree($path, fault - 1) { _ => fail crip.internal.io_fault("EIO", 0, $path) }
+                },
+                _ => $remove_tree?,
+            }
+        }),
         guard(mut b, svc, "Fs", "create_dir_mode", "path, mode", "path", "Exists,Denied,ENOSPC", "EIO"),
         guard(mut b, svc, "Fs", "create_dir_mode_os", "path, mode", "path:os", "Exists,Denied,ENOSPC", "EIO"),
         guard(mut b, svc, "Fs", "make_dir_all", "path", "path", "Denied,ENOSPC", "EIO"),
