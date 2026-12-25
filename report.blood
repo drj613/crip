@@ -132,7 +132,7 @@ priv fn strike_text(s: Strike, op: str, moves: Moves) -> str {
         .Lie => if s.fault == moves.half { "failed halfway: half of it ran, then reported ${s.fault}" } else { "lied: it worked, but reported ${s.fault}" },
         .Twist => "twisted: ${s.fault}, which is allowed but easy to forget",
         .Repeat => "repeated: ran twice",
-        .Crash => if s.fault == "half" { "crashed: half of it ran, then nothing until the restart" } else { "crashed: nothing runs until the restart" },
+        .Crash => if s.fault == "half" { "crashed: half of it ran, then nothing until the restart" } else if !s.fault.is_empty() { "crashed: part of it ran, then nothing until the restart" } else { "crashed: nothing runs until the restart" },
         .Outage => if s.calls > 0 {
             "outage: never ran, and reports ${s.fault} ${s.calls} times"
         } else {
@@ -200,6 +200,15 @@ priv fn attack_named(name: str) -> Option<Attack> {
     }
 }
 
+/// The start of a crash's name when it leaves part of a call done, as in `left2`.
+priv const LEFT: str = "left"
+priv fn left_no(fault: str) -> Option<u64> {
+    if fault.starts_with(LEFT) { (try std.num.parse_u64(fault[LEFT.len()..fault.len()])).ok() } else { .None }
+}
+
+/// Whether `fault` is a crash that leaves part of a call done.
+priv fn is_part(fault: str) -> bool { fault == "half" || left_no(fault).is_some() }
+
 /// Reads [[plan_text]]'s short form back, or `.None` when `text` isn't one.
 pub fn parse_plan(text: str) -> Option<Vec<Strike>> {
     let plan: Vec<Strike> = []
@@ -220,7 +229,7 @@ pub fn parse_plan(text: str) -> Option<Vec<Strike>> {
         }
         let fits = match attack {
             .Repeat | .Meanwhile => bits.len() == 2,
-            .Crash => bits.len() == 2 || (bits.len() == 3 && fault == "half"),
+            .Crash => bits.len() == 2 || (bits.len() == 3 && is_part(fault)),
             .Outage => !fault.is_empty() && bits.len() <= 4,
             .Cut => bits.len() == 3 && is_cut(fault),
             _ => !fault.is_empty() && bits.len() == 3,

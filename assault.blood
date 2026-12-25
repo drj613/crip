@@ -373,6 +373,7 @@ priv fn all_attacks(c: Call, at: u64, can_crash: bool) -> Vec<Strike> {
     if c.moves.meanwhile { out.push(Strike { at, attack: .Meanwhile }) }
     if can_crash && dead_order(c.moves) != .Pass { out.push(Strike { at, attack: .Crash }) }
     if can_crash && !c.moves.half.is_empty() { out.push(Strike { at, attack: .Crash, fault: "half" }) }
+    if can_crash { for n in 0..c.moves.left { out.push(Strike { at, attack: .Crash, fault: "$LEFT$n" }) } }
     out
 }
 
