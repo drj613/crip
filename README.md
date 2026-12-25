@@ -399,7 +399,7 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 - A file that is there is never reported `NotFound`, nor is a program that has already run in the scene.
   To have something else delete a file, use [`meanwhile`](#someone-else-at-work).
 - A program's calls are named by their first plain word too, as in `Process.run_status(git) status`, so
-  `target` and `skip` can pick one.
+  `target` and `skip` can pick one. A word right after an option isn't shown, as it can be a secret.
 - Input that is `closed` looks just like its normal end. A program that reads until the end needs
   `skip: ["closed"]`.
 - Giving the tested code a layer can make Blood refuse a borrowed path in it, such as
