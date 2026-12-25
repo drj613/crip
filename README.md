@@ -335,7 +335,8 @@ crip: withdraw: 2 calls, 4 attacks, 1 broke it
   within their work isn't tried.
 - Your rules have to hold whether or not the other one acted.
 - Code that checks a file and then writes it always has a gap in between, and `meanwhile` always finds it. To
-  try only changes made before the check, use `target: "Fs.read"`.
+  leave that gap out and keep every other attack, name the call that writes, as in
+  `skip: ["Fs.write:meanwhile"]`.
 - If your code holds a lock across a call and `act` wants the same lock, the test hangs.
 
 ## Options
