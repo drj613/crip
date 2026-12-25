@@ -155,9 +155,11 @@ error's name:
 - `Timeout`, `Busy`, `Connection`, `Unavailable`, `Offline`, `EIO`, `ENOSPC` and others like them stop
   every call to the service that can report them.
 - Most others, such as `Denied` or `Declined`, stop only the same call: being refused one file says
-  nothing about the next. `Fs.exists` and `Fs.stat` are only `Denied` as part of a whole folder going off
-  limits, so a lock and its data in the same folder are denied together. For a name right under `/` or in the
-  working folder, only that name goes off limits, with all in it.
+  nothing about the next.
+- `Fs.exists` and `Fs.stat` are the exception: they are only `Denied` as part of a whole folder going off
+  limits. Code that carries on after such a look is only found out if what it harms is in another folder, so
+  keep a lock and its data apart in your scene. For a name right under `/` or in the working folder, only that
+  name goes off limits, with all in it.
 - `NotFound`, `Exists` and others about what was asked for never last.
 
 If an outage that lasts breaks nothing either, crip also tries ones that end: after 2 calls, after 3, and
