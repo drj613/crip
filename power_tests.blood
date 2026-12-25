@@ -500,3 +500,84 @@ test "the report says what became of each file" {
     for (was, flushed, now, said) in cases { assert fate("/a", bytes_of(was), bytes_of(flushed), bytes_of(now)) == said }
 }
 priv fn bytes_of(text: Option<str>) -> Option<Vec<u8>> { match text { .Some(s) => .Some(raw(s)), .None => .None } }
+
+test "after a truce, flushing again saves what a failed flush lost" {
+    provide { Plot.Live, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        for truce in [false, true] {
+            put("/d/a", .Truncate, "old!", true)?
+            flush_folder()?
+            Plot.begin(parse_plan("3:refuse:EIO") ?? [], 100)
+            provide { Disk.Fs } {
+                let fd = std.sys.Fs.open("/d/a", .Truncate)?
+                defer shut(move fd)
+                std.sys.Fs.write_all(fd, std.bytes.of_str("new!"))?
+                assert (try std.sys.Fs.sync(fd, .Stable)) is .Err(_)
+                if truce { Plot.truce() }
+                std.sys.Fs.sync(fd, .Stable)?
+            }
+            assert (dump().get_cloned("/d/a") == .Some(raw("new!"))) == truce
+            // Nor does the report claim that the second flush saved nothing.
+            assert Plot.calls()[2].note.is_empty()
+        }
+    }
+}
+
+test "a power cut can undo a change to where a link points" {
+    provide { Plot.Live, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.symlink("/d/v1", "/d/now")?
+        flush_folder()?
+        std.sys.Fs.remove("/d/now")?
+        std.sys.Fs.symlink("/d/v2", "/d/now")?
+        assert cut_once("lost").0.starts_with("/d/now is ")
+        assert std.sys.Fs.read_link("/d/now")? == "/d/v1"
+    }
+}
+
+test "only changed names in / or . are worth losing, unless there are links to look out for" {
+    provide { Plot.Live } {
+        // Choice 0 is the names in `/`, and choice 1 those in `.`.
+        let cases: Vec<(str, Vec<str>)> = [("/a", ["lose0"]), ("a", ["lose1"]), ("/d/a", []), ("d/a", [])]
+        for (path, next) in cases {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d")?
+                std.sys.Fs.make_dir_all("d")?
+                put(path, .Truncate, "new!", false)?
+                assert [c.clone() for c in cut_once("").1 if c == "lose0" || c == "lose1"] == next
+            }
+        }
+        // The disk doesn't list links, so one that was removed can only be found by trying.
+        for cut in ["", "lose0"] {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d")?
+                std.sys.Fs.symlink("/d/v1", "/now")?
+                std.sys.Fs.symlink("/d/v1", "/d/now")?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+                flush_folder()?
+                std.sys.Fs.remove("/now")?
+                let next = cut_once(cut).1
+                if cut.is_empty() { assert next == ["lose0", "lose1", "lose2", "lost"] }
+                assert ((try std.sys.Fs.read_link("/now")) is .Ok(_)) == (cut == "lose0")
+            }
+        }
+    }
+}
+
+test "the report names four files or folders, and counts only what is left over" {
+    provide { Plot.Live } {
+        for (n, more) in [(4u64, false), (5, true)] {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                for i in 0..n { put("/f$i", .Truncate, "text", false)? }
+                assert cut_once("lost").0.ends_with(if more { ", and 1 more file" } else { "/f3 is gone" })
+            }
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                for i in 0..n { std.sys.Fs.make_dir_all("/d/e$i")? }
+                flush_folder()?
+                for i in 0..n { std.sys.Fs.remove_tree("/d/e$i")? }
+                let note = cut_once("lost").0
+                assert note.count(" is back") == 4 && note.contains(" more ") == more
+            }
+        }
+    }
+}
