@@ -8,10 +8,12 @@ pub struct Options {
     /// them, whatever this is.
     pub depth: u64 = 1,
     /// Errors that always tell the truth, so are never used to lie. A payment that answers
-    /// `Declined` really wasn't taken; one that answers `Timeout` may have been.
+    /// `Declined` really wasn't taken; one that answers `Timeout` may have been. `"Fs.rename:EIO"` is
+    /// honest only on calls whose name contains `Fs.rename`.
     pub honest: Vec<str> = [],
-    /// Attacks that can't happen here, so are never tried: an error, a twist, or a kind of attack such
-    /// as `repeat`. `"Fs.list:NotFound"` skips it only on calls whose name contains `Fs.list`.
+    /// Attacks that can't happen here, so are never tried: an error, a twist, a kind of attack such as
+    /// `repeat`, or a kind of power cut such as `gap`. `"Fs.list:NotFound"` skips it only on calls whose
+    /// name contains `Fs.list`.
     pub skip: Vec<str> = [],
     /// Attacks only calls whose name contains this, such as `"Fs.write"` or `"/orders.json"`, for code
     /// that makes too many calls to attack them all.
@@ -66,6 +68,9 @@ pub struct Report {
     pub attacks: u64,
     pub findings: Vec<Finding>,
     pub problem: Option<Problem>,
+    /// How many of the findings would have been made longer, with a second attack or a power cut, had
+    /// they broken nothing. What only breaks after one of them wasn't tried.
+    pub unextended: u64 = 0,
 }
 
 /// Attacks every call `scene` makes, one run at a time. The scene sets up a fresh world, does the
@@ -179,7 +184,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
         // A replay is planned from the untouched run, which is only sure to match up to the first attack.
         let until = if s.replaying { plan[0].at } else { plan[plan.len() - 1].at }
         if changed(s.parents[s.parent], calls, .Some(until)) is .Some(why) {
-            s.report.problem = .Some(.Drifted { plan: plan.clone(), why: why.clone() })
+            s.report.problem = .Some(.Drifted { plan: plan.clone(), why: with_answer(why, broke) })
             return
         }
         let why = missed(plan, calls)
@@ -188,7 +193,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
             s.report.problem = if s.replaying {
                 .Some(.StaleReplay { plan: plan.clone(), why: why.clone() })
             } else {
-                .Some(.Drifted { plan: plan.clone(), why: why.clone() })
+                .Some(.Drifted { plan: plan.clone(), why: with_answer(why, broke) })
             }
             return
         }
@@ -217,6 +222,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
         s.report.attacks += 1
     }
     if broke is .Some(rule) {
+        if !s.replaying && (plan.len() < options.depth || !cuts_after(plan, calls, options).is_empty()) { s.report.unextended += 1 }
         s.report.findings.push(Finding { rule: rule.clone(), plan: plan.clone(), calls: calls.clone() })
         return
     }
@@ -255,6 +261,11 @@ priv fn changed(was: Vec<str>, calls: Vec<Call>, until: Option<u64>) -> Option<s
         if calls[i].op != was[i] { return .Some("call ${i + 1} was ${was[i]}, and this time it was ${calls[i].op}") }
     }
     .None
+}
+
+/// `why` a run drifted, with what the scene answered, which is often the reason.
+priv fn with_answer(why: str, broke: Option<str>) -> str {
+    if broke is .Some(rule) { "$why. The scene answered \"$rule\"" } else { why.clone() }
 }
 
 /// Why an attack in `plan` didn't happen, if one didn't.
@@ -351,7 +362,7 @@ priv fn thorough(plan: Vec<Strike>) -> bool { plan.is_empty() || plan[plan.len()
 /// Every way to attack `c`, the call numbered `at`, but for the ones `options` rules out.
 priv fn attacks_on(c: Call, at: u64, can_crash: bool, options: Options) -> Vec<Strike> {
     [a.clone() for a in all_attacks(c, at, can_crash)
-        if !skipped(options, c.op, a) && !(a.attack is .Lie && options.honest.contains(a.fault))]
+        if !skipped(options, c.op, a) && !(a.attack is .Lie && lists(options.honest, c.op, a.fault))]
 }
 
 priv fn all_attacks(c: Call, at: u64, can_crash: bool) -> Vec<Strike> {
@@ -366,9 +377,15 @@ priv fn all_attacks(c: Call, at: u64, can_crash: bool) -> Vec<Strike> {
 }
 
 priv fn skipped(options: Options, op: str, a: Strike) -> bool {
-    options.skip.any({ entry =>
-        let (call, name) = skip_parts(entry)
-        op.contains(call) && (name == a.fault || name == attack_name(a.attack))
+    lists(options.skip, op, a.fault) || lists(options.skip, op, attack_name(a.attack))
+        || (a.attack is .Cut && lists(options.skip, op, cut_kind(a.fault)))
+}
+
+/// Whether `entries` has `name`, for every call or for one whose name `op` contains.
+priv fn lists(entries: Vec<str>, op: str, name: str) -> bool {
+    entries.any({ entry =>
+        let (call, n) = skip_parts(entry)
+        n == name && op.contains(call)
     })
 }
 
@@ -381,15 +398,16 @@ priv fn skip_parts(entry: str) -> (str, str) {
 
 /// The first name in `honest` or `skip` that none of `calls` offers, most likely a typo.
 priv fn unknown_name(options: Options, calls: Vec<Call>) -> Option<str> {
-    for name in options.honest {
-        if !calls.any({ c => c.moves.refuse.contains(name) || c.moves.lie.contains(name) }) { return .Some(name.clone()) }
+    for entry in options.honest {
+        let (call, name) = skip_parts(entry)
+        if !calls.any({ c => c.op.contains(call) && (c.moves.refuse.contains(name) || c.moves.lie.contains(name) || c.moves.spared.contains(name)) }) { return .Some(entry.clone()) }
     }
     for entry in options.skip {
         let (call, name) = skip_parts(entry)
-        // A kind of attack is no typo, even where no call is open to it.
-        let kind = attack_named(name) is .Some(_)
+        // A kind of attack or of power cut is no typo, even where no call is open to it.
+        let kind = attack_named(name) is .Some(_) || is_cut(name) || cut_kind(name) == name
         let known = calls.any({ c =>
-            c.op.contains(call) && (kind || all_attacks(c, 1, false).any({ a => name == a.fault || name == attack_name(a.attack) }))
+            c.op.contains(call) && (kind || c.moves.spared.contains(name) || all_attacks(c, 1, false).any({ a => name == a.fault || name == attack_name(a.attack) }))
         })
         if !known { return .Some(entry.clone()) }
     }

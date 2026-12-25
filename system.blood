@@ -120,7 +120,7 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     crip.internal.os_name, crip.internal.half, crip.internal.torn_order, crip.internal.short,
     crip.internal.rename_refusals, crip.internal.lock_refusals, crip.internal.open_refusals, crip.internal.read_order,
     crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed, crip.internal.new_seed,
-    crip.internal.len, crip.internal.resolve_refusals,
+    crip.internal.len, crip.internal.resolve_refusals, crip.internal.path_order, crip.internal.both,
 ])
 pub trait FsRival {}
 
@@ -140,6 +140,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
     let bytes = std.meta.local(mut b, "bytes")
     let one = std.meta.uint_lit(mut b, 1)
     let read_text = call(mut b, svc, "read_text", "path")
+    let text_there = there(mut b, svc, "path")
     let read_short = call_with(mut b, svc, "read_some_max", "fd, mut into", one)
     let capped = quote { crip.internal.short($max) }
     let read_max_short = call_with(mut b, svc, "read_some_max", "_fd, mut _into", capped)
@@ -154,7 +155,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
     let resolve_faults = quote { crip.internal.resolve_refusals($path) }
     let ops: Vec<std.meta.ImplFn> = [
         body("read_text", quote {
-            match crip.internal.text_order($path) {
+            match crip.internal.text_order($path, $text_there) {
                 crip.Order.Refuse { fault } => if crip.internal.text_garbled(fault) {
                     fail crip.internal.malformed()
                 } else {
@@ -748,15 +749,46 @@ priv fn blamed(mut b: std.meta.Builder, what: str) -> std.meta.Expr {
 /// `lie` if it did. A result that must be used exactly once can't be dropped, so leave `lie` empty.
 priv fn guard(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, what: str, refuse: str, lie: str) -> std.meta.ImplFn {
     let faults = std.meta.str_lit(mut b, refuse)
-    guard_with(mut b, svc, service, op, params, what, faults, lie)
+    let missing = if !refuse.split(",").contains("NotFound") { "" } else if op == "copy_file_with" { "from" } else { what }
+    guard_on(mut b, svc, service, op, params, what, faults, lie, if service == "Fs" { missing } else { "" })
 }
 priv fn guard_with(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, what: str, refuse: std.meta.Expr, lie: str) -> std.meta.ImplFn {
+    guard_on(mut b, svc, service, op, params, what, refuse, lie, if service == "Fs" && op != "resolve" { what } else { "" })
+}
+/// The `what` of a call that moves one file to another: both, as `/a -> /b`.
+priv fn moved(mut b: std.meta.Builder, from: str, to: str) -> std.meta.Expr {
+    let (a, z) = (blamed(mut b, from), blamed(mut b, to))
+    quote { crip.internal.both($a, $z) }
+}
+/// `missing` is the parameter that `NotFound` would be about, or `""`. A file that is there is never
+/// reported missing.
+priv fn guard_on(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, what: str, refuse: std.meta.Expr, lie: str, missing: str) -> std.meta.ImplFn {
     let go = call(mut b, svc, op, params)
     let path = blamed(mut b, what)
     let label = std.meta.str_lit(mut b, "$service.$op")
     let lies = std.meta.str_lit(mut b, lie)
-    let ask = quote { crip.internal.io_order($label, $path, $refuse, $lies) }
+    let shown = match op {
+        "rename" => moved(mut b, "from", "to"),
+        "rename_os" => moved(mut b, "from:os", "to:os"),
+        "exchange" => moved(mut b, "_from", "_to"),
+        _ => path,
+    }
+    let ask = if missing.is_empty() {
+        quote { crip.internal.io_order($label, $shown, $refuse, $lies) }
+    } else {
+        let found = there(mut b, svc, missing)
+        quote { crip.internal.path_order($label, $shown, $refuse, $lies, $found) }
+    }
     failing(mut b, op, ask, go, go, path, refuse, lie)
+}
+/// Whether the layer underneath has the file that parameter `what` names.
+priv fn there(mut b: std.meta.Builder, svc: std.meta.Def, what: str) -> std.meta.Expr {
+    let exists = call(mut b, svc, if what.ends_with(":os") { "exists_os" } else { "exists" }, what.replace(":os", ""))
+    // `try { exists? } catch { _ => true }`: an answer that can't be had counts as yes.
+    let yes = std.meta.bool_lit(mut b, true)
+    let body = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: exists })
+    let arm = std.meta.MatchArm { pat: std.meta.wild_pat(mut b), has_guard: false, guard: yes, body: yes }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Try { body, arms: [arm], pass_on: false })
 }
 /// `Fs.sync`, which after it failed once has nothing left to flush.
 priv fn syncing(mut b: std.meta.Builder, svc: std.meta.Def) -> std.meta.ImplFn {

@@ -61,6 +61,9 @@ pub struct Moves {
     pub meanwhile: bool = false,
     /// What else a power cut here could leave behind. [[power_cut]] fills this in.
     pub cuts: Vec<str> = [],
+    /// Errors left out of `refuse` because they can't happen this time, such as `NotFound` for a file
+    /// that is there. `Options.skip` and `Options.honest` may still name them.
+    pub spared: Vec<str> = [],
 }
 
 /// One call a rival saw: the operation, how it could be attacked, and the attack that hit it.
@@ -95,6 +98,9 @@ priv struct Down {
     /// Calls it may still fail before it ends by itself, so that code which retries until it works
     /// isn't stuck forever.
     priv left: u64,
+    /// The run's last call it can fail. Each try may take many calls that don't fail, so it also ends
+    /// with half of the run's calls still to go.
+    priv until: u64,
 }
 priv const OUTAGE_CALLS: u64 = 100
 /// A dead program's calls do nothing, so only the first of them are recorded, and it may make many more
@@ -136,7 +142,7 @@ pub shareable service Plot {
     fn fresh() -> u64
     /// Marks where the scene starts the program again, after its work and before its recovery. Calls
     /// before this can be attacked with a crash, and a crash or an outage ends here. Call it in every
-    /// run, crashed or not.
+    /// run, crashed or not. After a truce it counts as a restart at the truce.
     fn restart()
     /// Called by [[power_cut]], which is a restart too: what this run is to lose, or `""` for nothing.
     fn cut() -> str
@@ -198,7 +204,8 @@ pub layer Plot.Live: Plot {
     fn fresh() -> u64 { state.with_mutex { s => s.given += 1; s.given } }
     fn restart() {
         state.with_mutex { s =>
-            if s.truce { return }
+            // `max_calls` is 0 until a run begins.
+            if s.max_calls == 0 { return }
             s.dead = false
             s.outages = []
             s.calls.push(Call { op: RESTART.clone(), moves: Moves {}, hit: .None })
@@ -270,7 +277,7 @@ pub layer Plot.Shared: Plot needs { Plot, Meanwhile } {
 priv fn quiet_order(mut s: PlotState) -> Order {
     s.truce_calls += 1
     // `max_calls` is 0 until a run begins.
-    assert s.max_calls == 0 || s.truce_calls <= std.num.max(TRUCE_CALLS, s.max_calls)
+    if s.max_calls > 0 && s.truce_calls > std.num.max(TRUCE_CALLS, s.max_calls) { too_many_calls_after_the_truce() }
     .Pass
 }
 
@@ -278,13 +285,11 @@ priv fn quiet_order(mut s: PlotState) -> Order {
 priv fn next_order(mut s: PlotState, op: str, moves: Moves) -> Order {
     if s.dead {
         s.dead_calls += 1
-        // It loops for as long as every call fails.
-        assert s.dead_calls <= DEAD_CALLS
+        if s.dead_calls > DEAD_CALLS { too_many_calls_after_a_crash__skip_crash_for_code_that_loops_while_calls_fail() }
         if s.dead_calls > DEAD_RECORDED { return dead_order(moves) }
     } else {
         s.live_calls += 1
-        // A run this long is stuck, usually in a retry loop with no limit.
-        assert s.live_calls <= s.max_calls
+        if s.live_calls > s.max_calls { more_calls_than_max_calls__raise_it_or_fix_the_endless_retry() }
     }
     let at = s.calls.len() + 1
     let order = if s.dead { dead_order(moves) } else { outage_order(mut s, op, moves) }
@@ -300,11 +305,18 @@ priv fn next_order(mut s: PlotState, op: str, moves: Moves) -> Order {
     }
     if hit is .Some(p) {
         if p.attack is .Crash { s.dead = true; s.dead_calls = 0 }
-        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), left: if p.calls > 0 { p.calls - 1 } else { OUTAGE_CALLS } }) }
+        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), left: if p.calls > 0 { p.calls - 1 } else { OUTAGE_CALLS }, until: s.live_calls + (s.max_calls - s.live_calls) / 2 }) }
     }
     s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit, down })
     order
 }
+
+/// These trap, which ends the test with no report. A trap prints only the name of the function it was in,
+/// so the names say why. A run with more calls than `Options.max_calls` is usually stuck in a retry loop
+/// with no limit.
+priv fn more_calls_than_max_calls__raise_it_or_fix_the_endless_retry() { assert false }
+priv fn too_many_calls_after_a_crash__skip_crash_for_code_that_loops_while_calls_fail() { assert false }
+priv fn too_many_calls_after_the_truce() { assert false }
 
 /// What a call gets from a program that is dead: it doesn't run. One that can neither fail nor be left
 /// out runs all the same, as `close` does when the system tidies up.
@@ -324,7 +336,7 @@ priv fn outage_order(mut s: PlotState, op: str, moves: Moves) -> Order {
 priv fn outage_of(s: PlotState, op: str, moves: Moves) -> Option<u64> {
     for i in 0..s.outages.len() {
         let down = s.outages[i]
-        if down.left > 0 && lasts_until(down.op, down.fault, op, moves) { return .Some(i) }
+        if down.left > 0 && s.live_calls <= down.until && lasts_until(down.op, down.fault, op, moves) { return .Some(i) }
     }
     .None
 }
