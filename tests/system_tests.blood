@@ -325,7 +325,7 @@ test "every attack on every file call can be carried out" {
         }
         r.assert_survived()
         // 21 of the calls could be told their file is missing, were it not there.
-        assert (r.calls, r.attacks) == (48, 150)
+        assert (r.calls, r.attacks) == (48, 149)
         // Each could also be named in the list of a scene that makes no such call.
         provide { std.sys.MemFs, Foe.Fs } { Plot.begin([], 100); every_fs_call() }
         assert unlisted() == []
@@ -621,9 +621,9 @@ test "text can be garbled, an opened file is never lied about, and a close is ne
         fs_close(move std.sys.Fs.open("/new", .CreateNew)?)
         assert offers() == [
             "Fs.open(/f): Denied,EMFILE /  /  / false",
-            "Fs.close:  / EIO /  / false",
-            "Fs.open(/new): NotFound,Denied,EMFILE,Exists /  /  / false",
-            "Fs.close:  / EIO /  / false",
+            "Fs.close(/f):  / EIO /  / false",
+            "Fs.open(/new): Denied,EMFILE,Exists /  /  / false",
+            "Fs.close(/new):  / EIO /  / false",
         ]
     }
 }
@@ -669,7 +669,7 @@ test "a file that is there is never reported missing, and a skip may still name 
             "Fs.list(/d): Denied /  /  / false",
             "Fs.copy_file_with(/d/new): Denied,ENOSPC / EIO /  / false",
             "Fs.open_mode_os(/d/f): Denied,EMFILE /  /  / false",
-            "Fs.close:  / EIO /  / false",
+            "Fs.close(/d/f):  / EIO /  / false",
             "Fs.read(/d/none): NotFound,Denied,EIO /  /  / false",
             "Fs.read_text(/d/none): NotFound,Denied,EIO,Malformed /  /  / false",
             "Fs.copy_file_with(/d/f): NotFound,Denied,ENOSPC / EIO /  / false",
@@ -692,6 +692,466 @@ test "a file that is there is never reported missing, and a skip may still name 
         }
         r.assert_survived()
         assert (r.calls, r.attacks) == (3, 6)
+    }
+}
+
+/// Whether `path` opens. It is closed again at once.
+priv fn opens(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, how)) { .Ok(fd) => { fs_close(move fd); true }, .Err(_) => false }
+}
+priv fn opens_os(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 384)) { .Ok(fd) => { fs_close(move fd); true }, .Err(_) => false }
+}
+
+test "a new file in a folder that is there is never reported missing, and one in a missing folder is" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let creating: Vec<std.sys.OpenHow> = [
+            .Truncate, .Append, .CreateNew, .ReadCreate, .ReadWriteCreate, .ReadWriteCreateNoFollow, .ReadWriteCreateNew, .ReadWriteCreateTrunc,
+        ]
+        for i in 0..creating.len() {
+            Plot.begin([], 100)
+            assert opens("/d/a$i", creating[i]) && opens_os("/d/b$i", creating[i]) && opens("bare$i", creating[i])
+            assert !opens("/none/a", creating[i]) && !opens_os("/none/a", creating[i])
+            let opened = [c.moves.refuse.contains("NotFound") for c in Plot.calls() if c.op.starts_with("Fs.open")]
+            assert opened == [false, false, false, true, true]
+        }
+        // These don't create anything, so the file has to be there.
+        for how in [std.sys.OpenHow.Read, .WriteOnly, .ReadWrite] {
+            Plot.begin([], 100)
+            assert !opens("/d/none", how)
+            assert Plot.calls()[0].moves.refuse.contains("NotFound")
+        }
+    }
+}
+
+/// Reads each file as text, and answers those that could be reported garbled.
+priv fn garbled(paths: Vec<str>) -> Vec<str> needs { Plot, std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in paths {
+        let _: Option<str> = try std.sys.Fs.read_text(p)
+        let calls = Plot.calls()
+        if calls[calls.len() - 1].moves.refuse.contains("Malformed") { out.push(p.clone()) }
+    }
+    out
+}
+
+test "text that the program wrote itself is never garbled, wherever it was moved" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d/in")?
+        std.sys.Fs.write("/d/theirs", raw("theirs"))?
+        std.sys.Fs.write("/d/again", raw("theirs"))?
+        Plot.begin([], 100)
+        std.sys.Fs.write("/d/a", raw("whole"))?
+        std.sys.Fs.write_os(std.path.OsPath.from_str("/d/o"), raw("whole"))?
+        {
+            let fd = std.sys.Fs.open("/d/b", .Truncate)?
+            defer fs_close(move fd)
+            std.sys.Fs.write_all(fd, raw("in "))?
+            std.sys.Fs.write_all(fd, raw("parts é"))?
+        }
+        {
+            // Adding to it goes on from there.
+            let fd = std.sys.Fs.open("/d/b", .Append)?
+            defer fs_close(move fd)
+            std.sys.Fs.write_all(fd, raw(" and more"))?
+        }
+        {
+            let fd = std.sys.Fs.open("/d/at", .ReadWriteCreate)?
+            defer fs_close(move fd)
+            assert std.sys.Fs.write_at(fd, 0, raw("at 0"))? == 4
+        }
+        fs_close(move std.sys.Fs.open("/d/empty", .CreateNew)?)
+        {
+            // Cut to nothing first, it no longer holds anything of theirs.
+            let fd = std.sys.Fs.open("/d/again", .WriteOnly)?
+            defer fs_close(move fd)
+            std.sys.Fs.truncate(fd, 0)?
+            std.sys.Fs.write_all(fd, raw("whole"))?
+        }
+        assert garbled(["/d/a", "/d//./a", "/d/o", "/d/b", "/d/at", "/d/empty", "/d/again"]) == []
+        std.sys.Fs.rename("/d/a", "/d/in/a")?
+        std.sys.Fs.rename("/d/in", "/d/out")?
+        assert std.sys.Fs.copy_file_with("/d/b", "/d/copy", .{})? > 0
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/d/o"), std.path.OsPath.from_str("/d/link"))?
+        assert garbled(["/d/out/a", "/d/copy", "/d/link"]) == []
+        std.sys.Fs.exchange("/d/theirs", "/d/copy")?
+        assert garbled(["/d/theirs", "/d/copy"]) == ["/d/copy"]
+        // The next run has written nothing yet.
+        Plot.begin([], 100)
+        assert garbled(["/d/out/a"]) == ["/d/out/a"]
+    }
+    // A write reported as failed, but which worked, wrote the file too.
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        Plot.begin(one(1, .Lie, "EIO"), 100)
+        assert (try std.sys.Fs.write("/a", raw("whole"))) is .Err(_)
+        assert garbled(["/a"]) == []
+    }
+}
+
+test "text that isn't just what the program wrote can be garbled" {
+    provide { Plot.Live, std.sys.MemFs } {
+        std.sys.Fs.write("/theirs", raw("theirs"))?
+        std.sys.Fs.write("/both", raw("theirs, "))?
+        provide { Foe.Fs } {
+            Plot.begin([], 100)
+            // It isn't text at all.
+            std.sys.Fs.write("/bad", [255, 254])?
+            {
+                let fd = std.sys.Fs.open("/both", .Append)?
+                defer fs_close(move fd)
+                std.sys.Fs.write_all(fd, raw("mine"))?
+            }
+            {
+                // Written over in the middle.
+                let fd = std.sys.Fs.open("/middle", .ReadWriteCreate)?
+                defer fs_close(move fd)
+                std.sys.Fs.write_all(fd, raw("mine"))?
+                assert std.sys.Fs.write_at(fd, 1, raw("X"))? == 1
+            }
+            {
+                let fd = std.sys.Fs.open("/cut", .Truncate)?
+                defer fs_close(move fd)
+                std.sys.Fs.write_all(fd, raw("mine"))?
+                std.sys.Fs.truncate(fd, 2)?
+            }
+            assert garbled(["/theirs", "/both", "/middle", "/cut", "/bad"]) == ["/theirs", "/both", "/middle", "/cut", "/bad"]
+            std.sys.Fs.write("/changed", raw("mine"))?
+        }
+        // Someone else's change.
+        std.sys.Fs.write("/changed", raw("edit"))?
+        provide { Foe.Fs } {
+            assert garbled(["/changed"]) == ["/changed"]
+            for (attack, fault) in [(Attack.Lie, "ENOSPC"), (.Crash, "half"), (.Refuse, "ENOSPC")] {
+                // Call 2 is the write, and it may be cut off in the middle of a letter.
+                Plot.begin(one(2, attack, fault), 100)
+                {
+                    let fd = std.sys.Fs.open("/half", .Truncate)?
+                    defer fs_close(move fd)
+                    assert (try std.sys.Fs.write_all(fd, raw("aéé"))) is .Err(_)
+                }
+                Plot.restart()
+                // Of the refused write, nothing landed: the file is empty, as the program left it.
+                assert garbled(["/half"]) == (if attack is .Refuse { [] } else { ["/half"] })
+            }
+            Plot.begin(one(2, .Lie, "ENOSPC"), 100)
+            {
+                let fd = std.sys.Fs.open("/half", .Truncate)?
+                defer fs_close(move fd)
+                assert (try std.sys.Fs.write_all(fd, raw("mine"))) is .Err(_)
+            }
+        }
+        // The program wrote only half of it, so whoever wrote the rest may have changed more.
+        std.sys.Fs.write("/half", raw("mine"))?
+        provide { Foe.Fs } { assert garbled(["/half"]) == ["/half"] }
+    }
+}
+
+test "someone else's change to what the program wrote can garble it" {
+    provide { Plot.Live, std.sys.MemFs } {
+        provide { Editor, Plot.Shared } {
+            provide { Foe.Fs } {
+                let cases: Vec<(str, Vec<str>)> = [("", []), ("2:meanwhile", ["/a"])]
+                for (plan, expected) in cases {
+                    Plot.begin(parse_plan(plan) ?? [], 100)
+                    std.sys.Fs.write("/a", raw("mine"))?
+                    let _ = std.sys.Fs.exists("/a")?
+                    assert garbled(["/a"]) == expected
+                }
+            }
+        }
+    }
+}
+priv layer Editor: Meanwhile needs { std.sys.Fs } {
+    fn act() { std.sys.Fs.write("/a", raw("theirs")) ?? () }
+}
+
+test "a file that a power cut changed can be garbled, though the program wrote it" {
+    provide { Plot.Live } {
+        let changed: u64 = 0
+        let same: u64 = 0
+        let r = crip.assault("cut", .{ skip: ["refuse", "lie", "crash"] }) {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                crip.settle()
+                provide { Foe.Fs } { let _: Option<()> = try save_in_place("new!") }
+                crip.power_cut()
+                let text = std.sys.Fs.read_text("/d/a") ?? "not text"
+                let can = provide { Foe.Fs } { garbled(["/d/a"]) } == ["/d/a"]
+                if can == (text == "new!") { return .Some("wrong about \"$text\"") }
+                if can { changed += 1 } else { same += 1 }
+                .None
+            }
+        }
+        r.assert_survived()
+        assert changed > 0 && same > 0
+    }
+}
+
+/// Looks for `/d/x`, and says it isn't there when it can't tell. Then saves a new one.
+priv fn blind_save() -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("/d/x") ?? false { return true }
+    (try std.sys.Fs.write("/d/x", raw("new"))) is .Ok(_)
+}
+
+priv fn blind() -> Option<str> needs { Plot, std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/d") ?? ()
+    std.sys.Fs.write("/d/x", raw("old")) ?? ()
+    provide { Foe.Fs } { let _ = blind_save(); Plot.restart(); let _ = std.sys.Fs.exists("/d/x") ?? false }
+    Plot.truce()
+    if (std.sys.Fs.read_text("/d/x") ?? "") == "old" { .None } else { .Some("lost the old one") }
+}
+
+test "a look at a file is only denied when the whole folder is off limits" {
+    provide { Plot.Live } {
+        let r = crip.assault("blind", .{}) { provide { std.sys.MemFs } { blind() } }
+        r.assert_survived()
+        // Denied and crashed before the restart, and denied after it.
+        assert r.attacks == 3
+        // It comes after the attacks on single calls, so that one of those is the first in a report.
+        let all = crip.assault("tries", .{}) {
+            provide { std.sys.MemFs, Foe.Fs } {
+                let looked = (try std.sys.Fs.exists("/d/x")) is .Ok(_)
+                let read = (try std.sys.Fs.read("/d/x")) is .Ok(_)
+                if looked && !read && Plot.plan() == "no attack" { .None } else { .Some("attacked") }
+            }
+        }
+        assert [plan_text(f.plan) for f in all.findings] == ["2:refuse:NotFound", "2:refuse:Denied", "2:refuse:EIO", "1:outage:Denied"]
+        assert crip.assault("blind", .{ skip: ["refuse"] }) { provide { std.sys.MemFs } { blind() } }.attacks == 1
+        assert crip.assault("blind", .{ skip: ["outage"] }) { provide { std.sys.MemFs } { blind() } }.attacks == 1
+        assert crip.assault("blind", .{ skip: ["Fs.exists:Denied"] }) { provide { std.sys.MemFs } { blind() } }.attacks == 1
+        // An attack from an older report still replays.
+        assert crip.assault("blind", .{ only: "1:refuse:Denied" }) { provide { std.sys.MemFs } { blind() } }.findings.len() == 1
+    }
+}
+
+test "a folder that is off limits stops every call about what is in it, until the restart" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d/in")?
+        std.sys.Fs.write("/d/in/a", raw("x"))?
+        std.sys.Fs.write("/dd", raw("x"))?
+        // `/d/none` isn't there, so it is `/d` that can't be looked into.
+        Plot.begin(one(1, .Outage, "Denied"), 100)
+        assert (try std.sys.Fs.exists("/d/none/x")) is .Err(_)
+        for path in ["/d/in/a", "/d/./b", "/d//c"] {
+            assert why(try { let _ = std.sys.Fs.stat(path)? }) == "Permission denied"
+            assert why(try std.sys.Fs.write(path, raw("y"))) == "Permission denied"
+            assert !opens(path, .Append)
+        }
+        assert (try std.sys.Fs.rename("/dd", "/d/dd")) is .Err(_)
+        assert (try std.sys.Fs.list("/d")) is .Err(_)
+        assert (try std.sys.Fs.remove_tree("/d")) is .Err(_)
+        assert std.sys.Fs.read_text("/dd")? == "x"
+        let _ = std.sys.Fs.stat("/d")?
+        assert Plot.calls().filter({ c => c.down }).len() == 12
+        Plot.restart()
+        assert std.sys.Fs.read_text("/d/in/a")? == "x"
+        // A copy or a link needs the file it is made of, too.
+        Plot.begin(one(1, .Outage, "Denied"), 100)
+        assert (try std.sys.Fs.exists("/d/x")) is .Err(_)
+        assert (try std.sys.Fs.copy_file_with("/d/in/a", "/copy", .{})) is .Err(_)
+        assert (try std.sys.Fs.link_os(std.path.OsPath.from_str("/d/in/a"), std.path.OsPath.from_str("/link"))) is .Err(_)
+        assert std.sys.Fs.copy_file_with("/dd", "/copy", .{})? == 1
+        // Looked at from inside, it is the folder itself.
+        Plot.begin(one(1, .Outage, "Denied"), 100)
+        assert (try std.sys.Fs.exists("/d/in/.")) is .Err(_) && (try std.sys.Fs.exists("/d/in/.")) is .Err(_)
+        assert (try std.sys.Fs.read("/d/in/a")) is .Err(_)
+        std.sys.Fs.write("/d/b", raw("y"))?
+    }
+    provide { Plot.Live } {
+        let shown: Vec<(str, str)> = [("/d/x", "all in the folder /d"), ("/none/x", "/none and all in it")]
+        for (path, what) in shown {
+            let r = crip.assault("looks", .{ only: "1:outage:Denied" }) {
+                provide { std.sys.MemFs } {
+                    std.sys.Fs.make_dir_all("/d") ?? ()
+                    provide { Foe.Fs } { if (try std.sys.Fs.exists(path)) is .Err(_) { .Some("no answer") } else { .None } }
+                }
+            }
+            assert r.render().contains("call 1  Fs.exists($path)  <- outage: never ran, and reports Denied for $what from now on\n")
+        }
+    }
+}
+
+test "at the root and in the working folder, only the name that was looked at is off limits" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        for at in ["/", ""] {
+            std.sys.Fs.make_dir_all("${at}h/in")?
+            // `none` isn't there, so nobody can look into it, or make it.
+            for (look, name) in [("h", "h"), ("h/.//", "h"), ("none/deep/x", "none")] {
+                Plot.begin(one(1, .Outage, "Denied"), 100)
+                assert (try std.sys.Fs.exists("$at$look")) is .Err(_)
+                assert (try std.sys.Fs.write("$at$name", raw("x"))) is .Err(_)
+                assert (try std.sys.Fs.write("$at$name/in/x", raw("x"))) is .Err(_)
+                assert (try std.sys.Fs.list("$at$name")) is .Err(_)
+                std.sys.Fs.write("${at}other", raw("x"))?
+                std.sys.Fs.write("$at${name}2", raw("x"))?
+            }
+            // Below that, the folder is.
+            Plot.begin(one(1, .Outage, "Denied"), 100)
+            assert (try std.sys.Fs.exists("${at}h/x")) is .Err(_) && (try std.sys.Fs.exists("${at}h/y")) is .Err(_)
+            assert std.sys.Fs.exists("${at}h")?
+        }
+        // The root and the working folder themselves are refused alone.
+        for path in ["/", ".", "/."] {
+            Plot.begin([], 100)
+            assert std.sys.Fs.exists(path)?
+            assert Plot.calls()[0].moves.shut == ""
+        }
+    }
+}
+
+/// Fails open: when it can't tell whether the lock is there, it goes ahead and removes the data.
+priv fn clear_unless_locked(lock: str, data: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(lock) ?? false { return }
+    std.sys.Fs.remove(data) ?? ()
+}
+
+test "a lock that can't be looked at is found out when the data is elsewhere, whatever the paths look like" {
+    provide { Plot.Live } {
+        let cases: Vec<(str, str, str)> = [
+            ("/run/lock", "/data/x", "1:outage:Denied"),
+            ("/lock", "/data/x", "1:outage:Denied"),
+            ("/lock", "/data", "1:outage:Denied"),
+            ("lock", "data.txt", "1:outage:Denied"),
+            ("run/lock", "data.txt", "1:outage:Denied"),
+            // One folder is off limits with all in it, so the data can't be removed either.
+            ("/run/lock", "/run/x", ""),
+        ]
+        for (lock, data, found) in cases {
+            let r = crip.assault("lock", .{}) {
+                provide { std.sys.MemFs } {
+                    for path in [lock.clone(), data.clone()] {
+                        std.sys.Fs.make_dir_all(parent_of(path)) ?? ()
+                        std.sys.Fs.write(path, raw("kept")) ?? ()
+                    }
+                    provide { Foe.Fs } { clear_unless_locked(lock, data) }
+                    Plot.truce()
+                    if (std.sys.Fs.read_text(data) ?? "") == "kept" { .None } else { .Some("cleared while locked") }
+                }
+            }
+            assert std.text.join([plan_text(f.plan) for f in r.findings], " ") == found
+        }
+    }
+}
+
+test "a look that follows a link can be denied alone, and one that doesn't only with the folder" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/a", raw("x"))?
+        std.sys.Fs.symlink("/d/a", "/d/link")?
+        Plot.begin([], 100)
+        for path in ["/d/a", "/d/link"] {
+            let os = std.path.OsPath.from_str(path)
+            let _ = std.sys.Fs.stat_follow_os(os)?
+            let _ = std.sys.Fs.stat_os(os)?
+            let _ = std.sys.Fs.resolve(path)?
+        }
+        assert [c.moves.shut.clone() for c in Plot.calls()] == ["/d", "/d", "/d", "", "/d", ""]
+    }
+}
+
+/// Counts what is asked of the files underneath, by `Plot`.
+priv layer CountedLooks: std.sys.Fs needs { std.sys.Fs, Plot } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        Plot.remember("looked $path", "yes")
+        std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+test "after the truce, nobody looks for the folder that could be off limits" {
+    provide { Plot.Live, std.sys.MemFs } {
+        provide { CountedLooks } {
+            provide { Foe.Fs } {
+                Plot.begin([], 100)
+                let _ = std.sys.Fs.exists("/a/b/c")?
+                assert Plot.recall("looked /a/b").len() == 2
+                Plot.begin([], 100)
+                Plot.truce()
+                let _ = std.sys.Fs.exists("/a/b/c")?
+                assert [k.clone() for (k, _) in Plot.recall("looked")] == ["looked /a/b/c"]
+            }
+        }
+    }
+}
+
+test "a call on an open file says which file, and a target can pick it" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/f", raw("hello"))?
+        let early = std.sys.Fs.open("/f", .Read)?
+        defer fs_close(move early)
+        let into = std.bytes.Bytes.new()
+        Plot.begin([], 100)
+        {
+            let fd = std.sys.Fs.open("/d/a", .ReadWriteCreateTrunc)?
+            defer fs_close(move fd)
+            std.sys.Fs.write_all(fd, raw("hello"))?
+            assert std.sys.Fs.write_at(fd, 0, raw("hello"))? == 5
+            assert std.sys.Fs.read_at(fd, 0, 2, mut into)? == 2
+            let _ = std.sys.Fs.read_some(fd, mut into)?
+            let _ = std.sys.Fs.read_some_max(fd, mut into, 2)?
+            assert std.sys.Fs.size(fd)? == 5
+            let _ = std.sys.Fs.stat_fd(fd)?
+            std.sys.Fs.truncate(fd, 2)?
+            std.sys.Fs.lock(fd, .Exclusive)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        assert [c.op.clone() for c in Plot.calls()] == ["Fs.$op(/d/a)" for op in [
+            "open", "write_all", "write_at", "read_at", "read_some", "read_some_max", "size", "stat_fd", "truncate", "lock", "sync", "close",
+        ]]
+        // One opened before the run is unknown, as is one that was closed.
+        Plot.begin([], 100)
+        assert std.sys.Fs.size(early)? == 5
+        std.sys.Fs.sync(early, .Stable)?
+        assert [c.op.clone() for c in Plot.calls()] == ["Fs.size", "Fs.sync(${early.borrow().raw_fd()})"]
+        // A path that goes through a descriptor names the folder it stands for.
+        Plot.remember("fd 7", "? /d")
+        for path in ["/proc/self/fd/7/a", "/dev/fd/7/./a", "/proc/self/fd/7/.", "/proc/self/fd/8/a"] { let _: Option<bool> = try std.sys.Fs.exists(path) }
+        let seen = [c.op.clone() for c in Plot.calls()]
+        assert seen[2..].to_vec() == ["Fs.exists(/d/a)", "Fs.exists(/d/a)", "Fs.exists(/d)", "Fs.exists(/proc/self/fd/8/a)"]
+    }
+    provide { Plot.Live } {
+        let r = crip.assault("one file", .{ target: "/d/b" }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                provide { Foe.Fs } { let _: Option<()> = try save_aside("new!", true); .None }
+            }
+        }
+        // Opened, written, flushed, closed and renamed: 2 + 2 + 2 + 1 + 2.
+        assert r.attacks == 9
+    }
+}
+
+test "a descriptor that was closed elsewhere and used again isn't taken for the old file" {
+    provide { Plot.Live, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/b", raw("x"))?
+        Plot.begin([], 100)
+        let first = provide { Foe.Fs } { std.sys.Fs.open("/d/a", .Truncate)? }
+        let was = fd_key(first)
+        assert file_of(first) == "/d/a"
+        std.sys.Fs.close(move first)?
+        let second = std.sys.Fs.open("/d/b", .Append)?
+        // As if it got the same number, as on a real system.
+        if fd_key(second) != was { Plot.remember(fd_key(second), recalled(was)) }
+        assert file_of(second) == ""
+        provide { Foe.Fs } {
+            assert (try std.sys.Fs.write_all(second, raw("y"))) is .Ok(_)
+            fs_close(move second)
+        }
+        assert [c.op.clone() for c in Plot.calls()] == ["Fs.open(/d/a)", "Fs.write_all", "Fs.close"]
+    }
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        // Closing forgets it, and that goes on after the truce, for work that is tried again.
+        for over in [false, true] {
+            Plot.begin([], 100)
+            if over { Plot.truce() }
+            let fd = std.sys.Fs.open("/a", .Truncate)?
+            assert file_of(fd) == "/a" && Plot.recall("fd ").len() == 1
+            fs_close(move fd)
+            assert Plot.recall("fd ").is_empty()
+        }
     }
 }
 
@@ -1226,7 +1686,7 @@ test "only the numbers in names that Blood makes up are left out" {
     ] {
         assert steady(path) == shown
         assert label("Fs.read", path) == "Fs.read($shown)"
-        assert paths_in(label("Fs.rename", crip.internal.both(path, "/d/b"))) == [shown.clone(), "/d/b"]
+        provide { Plot.Live, std.sys.MemFs } { assert paths_in(label("Fs.rename", crip.internal.both(path, "/d/b"))) == [shown.clone(), "/d/b"] }
     }
     provide { Plot.Live, std.sys.MemFs, Host, Foe.Fs, Foe.Process } {
         Plot.begin([], 100)

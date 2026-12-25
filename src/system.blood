@@ -121,7 +121,10 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     crip.internal.rename_refusals, crip.internal.lock_refusals, crip.internal.open_refusals, crip.internal.read_order,
     crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed, crip.internal.new_seed,
     crip.internal.len, crip.internal.resolve_refusals, crip.internal.path_order, crip.internal.both,
-    crip.internal.tree_order, crip.internal.leave_tree,
+    crip.internal.tree_order, crip.internal.leave_tree, crip.internal.look_order, crip.internal.open_order,
+    crip.internal.follow_order, crip.internal.from_order, crip.internal.truncated,
+    crip.internal.fd_order, crip.internal.close_order,
+    crip.internal.opened, crip.internal.wrote, crip.internal.wrote_file, crip.internal.took_name,
 ])
 pub trait FsRival {}
 
@@ -137,6 +140,7 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
     let from = std.meta.local(mut b, "from")
     let to = std.meta.local(mut b, "to")
     let how = std.meta.local(mut b, "how")
+    let fd = std.meta.local(mut b, "fd")
     let max = std.meta.local(mut b, "_max_bytes")
     let bytes = std.meta.local(mut b, "bytes")
     let one = std.meta.uint_lit(mut b, 1)
@@ -166,14 +170,14 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
                 _ => $read_text?,
             }
         }),
-        shortened(mut b, svc, "Fs.read_some", "read_some", "fd, mut into", one, read_short, ""),
-        shortened(mut b, svc, "Fs.read_some_max", "read_some_max", "_fd, mut _into, _max_bytes", max, read_max_short, ""),
-        torn(mut b, svc, "Fs", "write_all", "fd, bytes", write_half, "ENOSPC"),
-        torn(mut b, svc, "Fs", "write_at", "fd, at, bytes", write_at_half, "ENOSPC"),
+        shortened(mut b, svc, "read_some", "fd, mut into", one, read_short),
+        shortened(mut b, svc, "read_some_max", "_fd, mut _into, _max_bytes", max, read_max_short),
+        torn(mut b, svc, "write_all", "fd, bytes", write_half),
+        torn(mut b, svc, "write_at", "fd, at, bytes", write_at_half),
         guard_with(mut b, svc, "Fs", "rename", "from, to", "from", rename_faults, "EIO"),
         guard_with(mut b, svc, "Fs", "rename_os", "from, to", "from:os", rename_os_faults, "EIO"),
         guard_with(mut b, svc, "Fs", "exchange", "_from, _to", "_from", exchange_faults, "EIO"),
-        guard_with(mut b, svc, "Fs", "lock", "fd, how", "", lock_faults, ""),
+        guard_with(mut b, svc, "Fs", "lock", "fd, how", "fd", lock_faults, ""),
         guard(mut b, svc, "Fs", "read", "path", "path", "NotFound,Denied,EIO", ""),
         guard(mut b, svc, "Fs", "read_into", "path, mut into", "path", "NotFound,Denied,EIO", ""),
         guard(mut b, svc, "Fs", "read_into_os", "path, mut into", "path:os", "NotFound,Denied,EIO", ""),
@@ -184,8 +188,8 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
         guard(mut b, svc, "Fs", "stat", "path", "path", "NotFound,Denied", ""),
         guard(mut b, svc, "Fs", "stat_os", "path", "path:os", "NotFound,Denied", ""),
         guard(mut b, svc, "Fs", "stat_follow_os", "path", "path:os", "NotFound,Denied", ""),
-        guard(mut b, svc, "Fs", "stat_fd", "fd", "", "EIO", ""),
-        guard(mut b, svc, "Fs", "size", "fd", "", "EIO", ""),
+        guard(mut b, svc, "Fs", "stat_fd", "fd", "fd", "EIO", ""),
+        guard(mut b, svc, "Fs", "size", "fd", "fd", "EIO", ""),
         guard(mut b, svc, "Fs", "exists", "path", "path", "Denied", ""),
         guard(mut b, svc, "Fs", "exists_os", "path", "path:os", "Denied", ""),
         guard(mut b, svc, "Fs", "read_link", "path", "path", "NotFound,Denied", ""),
@@ -213,15 +217,15 @@ priv fn fs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refu
         guard_with(mut b, svc, "Fs", "open_mode_os", "path, how, mode", "path:os", open_faults, ""),
         syncing(mut b, svc),
         guard(mut b, svc, "Fs", "sync_dir_os", "dir", "dir:os", "EIO", ""),
-        guard(mut b, svc, "Fs", "read_at", "fd, at, len, mut into", "", "EIO", ""),
-        guard(mut b, svc, "Fs", "truncate", "fd, len", "", "EIO", ""),
+        guard(mut b, svc, "Fs", "read_at", "fd, at, len, mut into", "fd", "EIO", ""),
+        guard(mut b, svc, "Fs", "truncate", "fd, len", "fd", "EIO", ""),
         guard(mut b, svc, "Fs", "mmap_ro_os", "path", "path:os", "NotFound,Denied,ENOMEM", ""),
-        guard(mut b, svc, "Fs", "mmap_ro_fd", "fd", "", "ENOMEM", ""),
-        guard(mut b, svc, "Fs", "mmap_shm_ro_fd", "fd", "", "ENOMEM", ""),
+        guard(mut b, svc, "Fs", "mmap_ro_fd", "fd", "fd", "ENOMEM", ""),
+        guard(mut b, svc, "Fs", "mmap_shm_ro_fd", "fd", "fd", "ENOMEM", ""),
         guard(mut b, svc, "Fs", "set_times", "path, _atime, _mtime", "path", "NotFound,Denied", ""),
         guard(mut b, svc, "Fs", "set_times_nofollow", "path, _atime, _mtime", "path", "NotFound,Denied", ""),
-        guard(mut b, svc, "Fs", "set_times_fd", "_fd, _atime, _mtime", "", "EPERM", ""),
-        closing(mut b, svc, "Fs", "move fd"),
+        guard(mut b, svc, "Fs", "set_times_fd", "_fd, _atime, _mtime", "_fd", "EPERM", ""),
+        closed(mut b, svc, "move fd", quote { crip.internal.close_order($fd) }),
         // Fakes always answer the same seed, so a leftover temporary file would block the next one. Real
         // disks give a new name each time.
         body("temp_seed", new_seed(mut b, svc)),
@@ -750,12 +754,14 @@ priv fn pass_fallible(mut b: std.meta.Builder, svc: std.meta.Def, op: str, param
     body(op, std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value }))
 }
 
-/// The parameter an error blames: `"path"`, `"path:os"` for an `OsPath`, or `""` for none.
+/// The parameter an error blames: `"path"`, `"path:os"` for an `OsPath`, or `""` for none, as for a descriptor.
 priv fn blamed(mut b: std.meta.Builder, what: str) -> std.meta.Expr {
-    if what.is_empty() { return std.meta.str_lit(mut b, "") }
+    if what.is_empty() || is_fd(what) { return std.meta.str_lit(mut b, "") }
     let name = std.meta.local(mut b, what.replace(":os", ""))
     if what.ends_with(":os") { quote { crip.internal.os_name($name) } } else { name }
 }
+
+priv fn is_fd(what: str) -> bool { what == "fd" || what == "_fd" }
 
 /// An operation that fails with an `IoError`: one named in `refuse` if it never happened, or in
 /// `lie` if it did. A result that must be used exactly once can't be dropped, so leave `lie` empty.
@@ -765,7 +771,7 @@ priv fn guard(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str,
     guard_on(mut b, svc, service, op, params, what, faults, lie, if service == "Fs" { missing } else { "" })
 }
 priv fn guard_with(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, what: str, refuse: std.meta.Expr, lie: str) -> std.meta.ImplFn {
-    guard_on(mut b, svc, service, op, params, what, refuse, lie, if service == "Fs" && op != "resolve" { what } else { "" })
+    guard_on(mut b, svc, service, op, params, what, refuse, lie, if service == "Fs" && op != "resolve" && !is_fd(what) { what } else { "" })
 }
 /// The `what` of a call that moves one file to another: both, as `/a -> /b`.
 priv fn moved(mut b: std.meta.Builder, from: str, to: str) -> std.meta.Expr {
@@ -785,13 +791,57 @@ priv fn guard_on(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: s
         "exchange" => moved(mut b, "_from", "_to"),
         _ => path,
     }
-    let ask = if missing.is_empty() {
+    let found = if missing.is_empty() { std.meta.bool_lit(mut b, false) } else { there(mut b, svc, missing) }
+    let ask = if service != "Fs" {
         quote { crip.internal.io_order($label, $shown, $refuse, $lies) }
+    } else if is_fd(what) {
+        let fd = std.meta.local(mut b, what)
+        quote { crip.internal.fd_order($label, $fd, $refuse, $lies) }
+    } else if ["exists", "exists_os", "stat", "stat_os", "read_link"].any({ o => o == op }) {
+        quote { crip.internal.look_order($label, $shown, $refuse, $found) }
+    } else if op == "stat_follow_os" || op == "resolve" {
+        quote { crip.internal.follow_order($label, $shown, $refuse, $found) }
+    } else if op == "copy_file_with" || op == "link_os" {
+        let from = blamed(mut b, if op == "link_os" { "from:os" } else { "from" })
+        quote { crip.internal.from_order($label, $shown, $from, $refuse, $lies, $found) }
+    } else if op == "open" || op == "open_mode_os" {
+        let how = std.meta.local(mut b, "how")
+        quote { crip.internal.open_order($label, $shown, $how, $found) }
     } else {
-        let found = there(mut b, svc, missing)
         quote { crip.internal.path_order($label, $shown, $refuse, $lies, $found) }
     }
-    failing(mut b, op, ask, go, go, path, refuse, lie)
+    let done = if service == "Fs" { noted(mut b, svc, op, quote { $go? }) } else { quote { $go? } }
+    failing(mut b, op, ask, done, done, path, refuse, lie)
+}
+/// `done`, which carries `op` out, followed by a note of what that did to the files.
+priv fn noted(mut b: std.meta.Builder, svc: std.meta.Def, op: str, done: std.meta.Expr) -> std.meta.Expr {
+    let os = if op.ends_with("_os") { ":os" } else { "" }
+    let yes = std.meta.bool_lit(mut b, op == "exchange")
+    match op {
+        "open" | "open_mode_os" => {
+            let (path, found) = (blamed(mut b, "path$os"), there(mut b, svc, "path$os"))
+            let how = std.meta.local(mut b, "how")
+            quote { crip.internal.opened($path, $how, $found, $done) }
+        },
+        "write" | "write_os" => {
+            let path = blamed(mut b, "path$os")
+            let bytes = std.meta.local(mut b, "bytes")
+            quote { crip.internal.wrote_file($path, $bytes, $done) }
+        },
+        "rename" | "rename_os" | "link_os" | "copy_file_with" => {
+            let (a, z) = (blamed(mut b, "from$os"), blamed(mut b, "to$os"))
+            quote { crip.internal.took_name($a, $z, $yes, $done) }
+        },
+        "truncate" => {
+            let (fd, len) = (std.meta.local(mut b, "fd"), std.meta.local(mut b, "len"))
+            quote { crip.internal.truncated($fd, $len, $done) }
+        },
+        "exchange" => {
+            let (a, z) = (blamed(mut b, "_from"), blamed(mut b, "_to"))
+            quote { crip.internal.took_name($a, $z, $yes, $done) }
+        },
+        _ => done,
+    }
 }
 /// Whether the layer underneath has the file that parameter `what` names.
 priv fn there(mut b: std.meta.Builder, svc: std.meta.Def, what: str) -> std.meta.Expr {
@@ -822,7 +872,7 @@ priv fn socket_guard(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params
     let faults = std.meta.str_lit(mut b, refuse)
     let lies = std.meta.str_lit(mut b, lie)
     let ask = quote { crip.internal.net_order($label, $fd, $faults, $lies) }
-    failing(mut b, op, ask, go, go, path, faults, lie)
+    failing(mut b, op, ask, quote { $go? }, quote { $go? }, path, faults, lie)
 }
 /// Taking the next connection, which finds nobody there only when the listener doesn't wait.
 priv fn accepting(mut b: std.meta.Builder, svc: std.meta.Def, op: str) -> std.meta.ImplFn {
@@ -833,17 +883,21 @@ priv fn accepting(mut b: std.meta.Builder, svc: std.meta.Def, op: str) -> std.me
     let none = std.meta.str_lit(mut b, "")
     let faults = quote { crip.internal.accept_refusals($fd) }
     let ask = quote { crip.internal.net_order($label, $fd, $faults, $none) }
-    failing(mut b, op, ask, go, go, path, faults, "")
+    failing(mut b, op, ask, quote { $go? }, quote { $go? }, path, faults, "")
 }
 /// A write of a whole buffer. When it fails, none of it may have landed, or the first half.
-priv fn torn(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: str, params: str, half: std.meta.Expr, fault: str) -> std.meta.ImplFn {
+priv fn torn(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, half: std.meta.Expr) -> std.meta.ImplFn {
     let go = call(mut b, svc, op, params)
-    let path = std.meta.str_lit(mut b, "")
+    let fd = std.meta.local(mut b, "fd")
     let bytes = std.meta.local(mut b, "bytes")
-    let label = std.meta.str_lit(mut b, "$service.$op")
-    let faults = std.meta.str_lit(mut b, fault)
-    let ask = quote { crip.internal.torn_order($label, crip.internal.len($bytes), $faults) }
-    failing(mut b, op, ask, go, half, path, faults, fault)
+    let label = std.meta.str_lit(mut b, "Fs.$op")
+    body(op, quote {
+        match crip.internal.torn_order($label, $fd, crip.internal.len($bytes), "ENOSPC") {
+            crip.Order.Refuse { fault } => fail crip.internal.io_fault("ENOSPC", fault, ""),
+            crip.Order.Lie { fault } => match $half? { _ => fail crip.internal.io_fault("ENOSPC", fault, "") },
+            _ => crip.internal.wrote($fd, $bytes, $go?),
+        }
+    })
 }
 /// `close` gives the handle up whatever it answers, so it can report an error but never be refused.
 priv fn closing(mut b: std.meta.Builder, svc: std.meta.Def, service: str, params: str) -> std.meta.ImplFn {
@@ -863,34 +917,34 @@ priv fn closed(mut b: std.meta.Builder, svc: std.meta.Def, params: str, ask: std
         }
     })
 }
-/// `done` is what really happens before a lie.
+/// `go` carries the call out, and `done` is what really happens before a lie.
 priv fn failing(mut b: std.meta.Builder, op: str, ask: std.meta.Expr, go: std.meta.Expr, done: std.meta.Expr, path: std.meta.Expr, refuse: std.meta.Expr, lie: str) -> std.meta.ImplFn {
     let lies = std.meta.str_lit(mut b, lie)
     if lie.is_empty() {
         return body(op, quote {
             match $ask {
                 crip.Order.Refuse { fault } => fail crip.internal.io_fault($refuse, fault, $path),
-                _ => $go?,
+                _ => $go,
             }
         })
     }
     body(op, quote {
         match $ask {
             crip.Order.Refuse { fault } => fail crip.internal.io_fault($refuse, fault, $path),
-            crip.Order.Lie { fault } => match $done? { _ => fail crip.internal.io_fault($lies, fault, $path) },
-            _ => $go?,
+            crip.Order.Lie { fault } => match $done { _ => fail crip.internal.io_fault($lies, fault, $path) },
+            _ => $go,
         }
     })
 }
 
 /// A read of an open file that may answer with less than there is.
-priv fn shortened(mut b: std.meta.Builder, svc: std.meta.Def, label: str, op: str, params: str, max: std.meta.Expr, short: std.meta.Expr, path: str) -> std.meta.ImplFn {
+priv fn shortened(mut b: std.meta.Builder, svc: std.meta.Def, op: str, params: str, max: std.meta.Expr, short: std.meta.Expr) -> std.meta.ImplFn {
     let go = call(mut b, svc, op, params)
-    let name = std.meta.str_lit(mut b, label)
-    let blame = std.meta.str_lit(mut b, path)
+    let label = std.meta.str_lit(mut b, "Fs.$op")
+    let fd = std.meta.local(mut b, params.split(", ")[0])
     body(op, quote {
-        match crip.internal.read_order($name, $max) {
-            crip.Order.Refuse { fault } => fail crip.internal.io_fault("EIO", fault, $blame),
+        match crip.internal.read_order($label, $fd, $max) {
+            crip.Order.Refuse { fault } => fail crip.internal.io_fault("EIO", fault, ""),
             crip.Order.Twist { twist } => $short?,
             _ => $go?,
         }

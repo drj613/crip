@@ -14,8 +14,62 @@ pub fn crip.internal.io_order(op: str, what: str, refuse: str, lie: str) -> Orde
 
 /// Like [[crip.internal.io_order]], for a call about a file. One that is `there` is never reported
 /// `NotFound`: only someone else could have taken it away, and that is for a `Meanwhile` to do.
-pub fn crip.internal.path_order(op: str, what: str, refuse: str, lie: str, there: bool) -> Order needs { Plot } {
-    sparing(label(op, what), names(refuse), if there { ["NotFound"] } else { [] }, Moves { lie: names(lie) })
+pub fn crip.internal.path_order(op: str, what: str, refuse: str, lie: str, there: bool) -> Order needs { Plot, std.sys.Fs } {
+    sparing(label(op, real(what)), names(refuse), if there { ["NotFound"] } else { [] }, Moves { lie: names(lie) })
+}
+
+/// Like [[crip.internal.path_order]], for a call that only asks what is at `what`. The one thing that can
+/// keep the answer from it is a folder above that is off limits, along with all in it.
+pub fn crip.internal.look_order(op: str, what: str, refuse: str, there: bool) -> Order needs { Plot, std.sys.Fs } {
+    let path = real(what)
+    let (shut, shut_itself) = if Plot.truced() { ("", false) } else { shut_for(std.path.normalize(path), what.ends_with("/.")) }
+    sparing(label(op, path), names(refuse), if there { ["NotFound"] } else { [] }, Moves { shut, shut_itself })
+}
+/// Like [[crip.internal.look_order]], for a call that follows links. What a link leads to can be off limits
+/// alone.
+pub fn crip.internal.follow_order(op: str, what: str, refuse: str, there: bool) -> Order needs { Plot, std.sys.Fs } {
+    if !Plot.truced() && (try std.sys.Fs.read_link(what)) is .Ok(_) { return crip.internal.path_order(op, what, refuse, "", there) }
+    crip.internal.look_order(op, what, refuse, there)
+}
+/// What is off limits when looking at `path` is denied, and whether it can't be reached itself either. That is
+/// the nearest folder above that is there: `/a` for `/a/b/c` when there is no `/a/b`. When `within`, `path` was
+/// looked at from inside, as `/a/.`, so it is `/a` itself.
+///
+/// The root and the working folder are never off limits, as that would stop everything and hide what goes
+/// wrong after the look. Only the name right below them is, with all in it.
+priv fn shut_for(path: str, within: bool) -> (str, bool) needs { std.sys.Fs } {
+    if path == "/" || path == "." { return ("", false) }
+    if within && (std.sys.Fs.exists(path) ?? true) { return (path.clone(), false) }
+    let at = path.clone()
+    let dir = parent_of(at)
+    while dir != "/" && dir != "." {
+        if std.sys.Fs.exists(dir) ?? true { return (dir, false) }
+        at = dir
+        dir = parent_of(at)
+    }
+    (at, true)
+}
+
+/// Like [[crip.internal.path_order]], for a call on `what` that also needs the file `from`.
+pub fn crip.internal.from_order(op: str, what: str, from: str, refuse: str, lie: str, there: bool) -> Order needs { Plot, std.sys.Fs } {
+    sparing(label(op, real(what)), names(refuse), if there { ["NotFound"] } else { [] }, Moves { lie: names(lie), from: real(from) })
+}
+/// The folder that `path` is in: `.` for `a`.
+priv fn parent_of(path: str) -> str {
+    let dir = std.path.parent(std.path.normalize(path)) ?? ""
+    if dir.is_empty() { "." } else { dir }
+}
+
+/// Asks about opening `what`. One that `how` would create needs only its folder to be there.
+pub fn crip.internal.open_order(op: str, what: str, how: std.sys.OpenHow, there: bool) -> Order needs { Plot, std.sys.Fs } {
+    let found = there || Plot.truced() || (creates(how) && (std.sys.Fs.exists(parent_of(what)) ?? true))
+    crip.internal.path_order(op, what, crip.internal.open_refusals(how), "", found)
+}
+priv fn creates(how: std.sys.OpenHow) -> bool {
+    match how {
+        .Read | .ReadNonBlock | .ReadNonBlockNoFollow | .WriteOnly | .WriteOnlyNoFollow | .ReadWrite | .ReadWriteNoFollow => false,
+        _ => true,
+    }
 }
 
 /// Asks about a call that could report all of `refuse`, but none of `spared` this time. A refusal is
@@ -26,6 +80,118 @@ priv fn sparing(op: str, refuse: Vec<str>, spared: Vec<str>, moves: Moves) -> Or
         .Refuse { fault } => .Refuse { fault: refuse.index_of(left[fault]) ?? 0 },
         o => o,
     }
+}
+
+// --- What a run has done to its files
+//
+// `Plot` remembers the file each descriptor was opened as, under `fd 3`, and what the program wrote to each
+// file, under `text /a`.
+
+/// The file open as `fd`, or `""` when it wasn't opened through this rival. A number is soon used again, so
+/// what is open now has to be the very file that was opened.
+priv fn file_of(fd: std.os.Fd) -> str needs { Plot, std.sys.Fs } {
+    let (id, path) = opened_as(fd_key(fd))
+    if path.is_empty() || !same_file(id, id_of(fd)) { "" } else { path }
+}
+priv fn fd_key(fd: std.os.Fd) -> str { "fd ${fd.borrow().raw_fd()}" }
+/// What is kept under `key`: which file it is, and the path it was opened with.
+priv fn opened_as(key: str) -> (str, str) needs { Plot } {
+    let kept = recalled(key)
+    let parts = kept.split(" ")
+    if parts.len() < 2 { ("", "") } else { (parts[0].clone(), std.text.join(parts[1..].to_vec(), " ")) }
+}
+/// The number that tells the file open as `fd` from others, or `?` when there is none.
+priv fn id_of(fd: std.os.Fd) -> str needs { std.sys.Fs } {
+    let now: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    if now is .Some(s) { id_text(s) } else { "?" }
+}
+priv fn id_text(s: std.sys.Stat) -> str {
+    if s.file_id() is .None { "?" } else { "${s.dev}:${s.inode_hi}:${s.inode}" }
+}
+priv fn same_file(a: str, b: str) -> bool { a == b || a == "?" || b == "?" }
+priv fn recalled(key: str) -> str needs { Plot } {
+    for (k, v) in Plot.recall(key) { if k == key { return v.clone() } }
+    ""
+}
+
+/// `path` with the folder that a descriptor stands for in place of `/proc/self/fd/3`.
+priv fn real(path: str) -> str needs { Plot, std.sys.Fs } {
+    for start in ["/proc/self/fd/", "/dev/fd/"] {
+        if !path.starts_with(start) { continue }
+        let tail: str = path[start.len()..path.len()].clone()
+        let parts = tail.split("/")
+        let (id, file) = opened_as("fd ${parts[0]}")
+        let now: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$start${parts[0]}"))
+        if file.is_empty() || !same_file(id, if now is .Some(s) { id_text(s) } else { "?" }) { continue }
+        let rest = std.text.join([p.clone() for p in parts[1..].to_vec() if !p.is_empty() && p != "."], "/")
+        return if rest.is_empty() { file } else if file.ends_with("/") { "$file$rest" } else { "$file/$rest" }
+    }
+    path.clone()
+}
+
+/// Remembers which file `fd` is, and that it is empty when `how` leaves it so.
+pub fn crip.internal.opened(path: str, how: std.sys.OpenHow, there: bool, move fd: std.os.Fd) -> std.os.Fd needs { Plot, std.sys.Fs } {
+    let file = real(path)
+    Plot.remember(fd_key(fd), "${id_of(fd)} $file")
+    if !Plot.truced() {
+        let empty = match how { .Truncate | .CreateNew | .ReadWriteCreateNew | .ReadWriteCreateTrunc => true, _ => creates(how) && !there }
+        if empty { Plot.remember(text_key(file), sum_of(NO_BYTES, [])) }
+    }
+    fd
+}
+
+priv fn text_key(path: str) -> str { "text ${std.path.normalize(path)}" }
+/// A length and a checksum. `sum_of(sum_of(NO_BYTES, a), b)` is that of `a` followed by `b`.
+priv const NO_BYTES: str = "0 0"
+priv fn sum_of(before: str, more: [u8]) -> str {
+    let parts = before.split(" ")
+    let len = std.num.parse_u64(parts[0]) ?? 0
+    let crc = std.num.parse_u64(parts[1]) ?? 0
+    "${len + more.len()} ${std.hash.crc32_from(crc.to_u32(), more)}"
+}
+
+/// Remembers that all of `bytes` was written to `path`, which held anything else before.
+pub fn crip.internal.wrote_file(path: str, bytes: [u8], _done: ()) needs { Plot, std.sys.Fs } {
+    if !Plot.truced() { Plot.remember(text_key(real(path)), sum_of(NO_BYTES, bytes)) }
+}
+/// Remembers that all of `bytes` was written to `fd`, as if at its end. When it went elsewhere, the file no
+/// longer matches what is remembered, and [[crip.internal.text_order]] sees that.
+pub fn crip.internal.wrote<T>(fd: std.os.Fd, bytes: [u8], move done: T) -> T needs { Plot, std.sys.Fs } {
+    if Plot.truced() { return done }
+    let key = text_key(file_of(fd))
+    let before = recalled(key)
+    if !before.is_empty() { Plot.remember(key, sum_of(before, bytes)) }
+    done
+}
+/// Remembers that `fd` was cut off at `len` bytes. Cut to nothing, whatever it held before is gone.
+pub fn crip.internal.truncated(fd: std.os.Fd, len: u64, _done: ()) needs { Plot, std.sys.Fs } {
+    if len > 0 || Plot.truced() { return }
+    let file = file_of(fd)
+    if !file.is_empty() { Plot.remember(text_key(file), sum_of(NO_BYTES, [])) }
+}
+/// Remembers what was written to `from`, or to anything in it, as written to `to`. With `swap`, the other
+/// way around too.
+pub fn crip.internal.took_name<T>(from: str, to: str, swap: bool, move done: T) -> T needs { Plot, std.sys.Fs } {
+    if Plot.truced() { return done }
+    let (a, z) = (text_key(real(from)), text_key(real(to)))
+    let there = under(a)
+    let here = if swap { under(z) } else { [] }
+    for (rest, sum) in there { Plot.remember("$z$rest", sum) }
+    for (rest, sum) in here { Plot.remember("$a$rest", sum) }
+    done
+}
+/// What is remembered of `key` and all in it, by the rest of each name.
+priv fn under(key: str) -> Vec<(str, str)> needs { Plot } {
+    [(k[key.len()..k.len()].clone(), v.clone()) for (k, v) in Plot.recall(key) if k == key || k.starts_with("$key/")]
+}
+
+/// Whether the file at `path` holds just what the program wrote to it in this run, and that is text.
+priv fn own_text(path: str) -> bool needs { Plot, std.sys.Fs } {
+    if Plot.truced() { return false }
+    let sum = recalled(text_key(real(path)))
+    if sum.is_empty() { return false }
+    let now: Option<str> = try std.sys.Fs.read_text(path)
+    now is .Some(text) && sum_of(NO_BYTES, std.bytes.of_str(text)) == sum
 }
 
 priv fn label(op: str, what: str) -> str { if what.is_empty() { op.clone() } else { "$op(${steady(what)})" } }
@@ -61,10 +227,21 @@ priv fn standing(op: str, until: str) -> str needs { Plot } {
 }
 
 pub fn crip.internal.len(bytes: [u8]) -> u64 { bytes.len() }
+/// Asks about a call on `fd`, which a report shows by the file's name.
+pub fn crip.internal.fd_order(op: str, fd: std.os.Fd, refuse: str, lie: str) -> Order needs { Plot, std.sys.Fs } {
+    crip.internal.io_order(op, file_of(fd), refuse, lie)
+}
+/// Asks about closing `fd`, which gives it up whatever the answer.
+pub fn crip.internal.close_order(fd: std.os.Fd) -> Order needs { Plot, std.sys.Fs } {
+    let order = crip.internal.fd_order("Fs.close", fd, "", "EIO")
+    Plot.remember(fd_key(fd), "")
+    order
+}
 /// Asks about a write of a whole buffer, which can fail or be cut off with half of it done.
-pub fn crip.internal.torn_order(op: str, len: u64, fault: str) -> Order needs { Plot } {
-    if len == 0 { return Plot.order(op, Moves {}) }
-    Plot.order(op, Moves { refuse: [fault.clone()], lie: [fault.clone()], half: fault.clone() })
+pub fn crip.internal.torn_order(op: str, fd: std.os.Fd, len: u64, fault: str) -> Order needs { Plot, std.sys.Fs } {
+    let name = label(op, file_of(fd))
+    if len == 0 { return Plot.order(name, Moves {}) }
+    Plot.order(name, Moves { refuse: [fault.clone()], lie: [fault.clone()], half: fault.clone() })
 }
 /// How much of a write lands before it fails partway.
 pub fn crip.internal.half(bytes: [u8]) -> u64 { bytes.len() / 2 }
@@ -212,9 +389,9 @@ pub fn crip.internal.run_killed(move out: std.sys.Output) -> std.sys.Output {
 pub fn crip.internal.os_name(path: std.path.OsPath) -> str { path.to_str_lossy() }
 
 /// What a report calls a rename: `/a -> /b`.
-pub fn crip.internal.both(from: str, to: str) -> str { "${steady(from)}$ARROW${steady(to)}" }
+pub fn crip.internal.both(from: str, to: str) -> str needs { Plot, std.sys.Fs } { "${steady(real(from))}$ARROW${steady(real(to))}" }
 priv const ARROW: str = " -> "
-/// The files a call names: `/a` and `/b` for `Fs.rename(/a -> /b)`, and none for `Fs.close`.
+/// The files a call names: `/a` and `/b` for `Fs.rename(/a -> /b)`, and none for `Clock.now`.
 priv fn paths_in(op: str) -> Vec<str> {
     let parts = op.split("(")
     if parts.len() < 2 || !op.ends_with(")") { return [] }
@@ -228,7 +405,7 @@ priv fn paths_in(op: str) -> Vec<str> {
 pub fn crip.internal.tree_order(path: str) -> Order needs { Plot, std.sys.Fs } {
     let n = if Plot.truced() { 0 } else { inside(path).len() }
     // With only one thing to remove, leaving it is the same as not having begun.
-    Plot.order(label("Fs.remove_tree", path), Moves { refuse: ["Denied"], lie: ["EIO"], left: if n < 2 { n } else { 1 + std.num.min(n, LEFT_TRIED) } })
+    Plot.order(label("Fs.remove_tree", real(path)), Moves { refuse: ["Denied"], lie: ["EIO"], left: if n < 2 { n } else { 1 + std.num.min(n, LEFT_TRIED) } })
 }
 priv const LEFT_TRIED: u64 = 8
 
@@ -283,14 +460,17 @@ pub fn crip.internal.open_refusals(how: std.sys.OpenHow) -> str {
 }
 
 priv const SYNC_REFUSE: str = "EIO,ENOSPC"
-priv fn sync_label(fd: std.os.Fd) -> str { "Fs.sync(${fd.borrow().raw_fd()})" }
-pub fn crip.internal.sync_order(fd: std.os.Fd) -> Order needs { Plot } {
+priv fn sync_label(fd: std.os.Fd) -> str needs { Plot, std.sys.Fs } {
+    let file = file_of(fd)
+    label("Fs.sync", if file.is_empty() { "${fd.borrow().raw_fd()}" } else { file })
+}
+pub fn crip.internal.sync_order(fd: std.os.Fd) -> Order needs { Plot, std.sys.Fs } {
     Plot.order(sync_label(fd), Moves { refuse: names(SYNC_REFUSE) })
 }
 pub fn crip.internal.sync_fault(fault: u64) -> std.sys.IoError { crip.internal.io_fault(SYNC_REFUSE, fault, "") }
 /// Whether this file's last flush failed with `EIO` and nothing was written since. Linux then drops what
 /// it couldn't write, so flushing again works and saves nothing: only writing it again does.
-pub fn crip.internal.nothing_to_flush(fd: std.os.Fd) -> bool needs { Plot } {
+pub fn crip.internal.nothing_to_flush(fd: std.os.Fd) -> bool needs { Plot, std.sys.Fs } {
     if Plot.truced() { return false }
     let op = sync_label(fd)
     let calls = Plot.past(["Fs.write", "Fs.open"])
@@ -323,13 +503,18 @@ pub fn crip.internal.resolve_refusals(path: str) -> str {
 }
 
 /// A read of an open file, which may answer with less than there is.
-pub fn crip.internal.read_order(op: str, max: u64) -> Order needs { Plot } {
-    if max == 0 { return Plot.order(op, Moves {}) }
-    Plot.order(op, Moves { refuse: ["EIO"], twist: ["short"] })
+pub fn crip.internal.read_order(op: str, fd: std.os.Fd, max: u64) -> Order needs { Plot, std.sys.Fs } {
+    let name = label(op, file_of(fd))
+    if max == 0 { return Plot.order(name, Moves {}) }
+    Plot.order(name, Moves { refuse: ["EIO"], twist: ["short"] })
 }
 
-pub fn crip.internal.text_order(path: str, there: bool) -> Order needs { Plot } {
-    sparing(label("Fs.read_text", path), ["NotFound", "Denied", "EIO", "Malformed"], if there { ["NotFound"] } else { [] }, Moves {})
+/// Asks about reading a file as text. What the program wrote itself and nothing has changed since isn't
+/// garbled. A file that was there before may be, as people edit those.
+pub fn crip.internal.text_order(path: str, there: bool) -> Order needs { Plot, std.sys.Fs } {
+    let spared: Vec<str> = if there { ["NotFound"] } else { [] }
+    if own_text(path) { spared.push("Malformed") }
+    sparing(label("Fs.read_text", real(path)), ["NotFound", "Denied", "EIO", "Malformed"], spared, Moves {})
 }
 /// Whether the refusal is `Malformed`, which isn't an `IoError`.
 pub fn crip.internal.text_garbled(fault: u64) -> bool { fault == 3 }
