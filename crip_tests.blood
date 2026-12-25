@@ -118,8 +118,9 @@ test "a truce stops both the attacks and the recording" {
         Plot.begin([Strike { at: 1, attack: .Refuse, fault: "Trouble.Busy" }], 100)
         Plot.truce()
         provide { Tally.Live, Store.Fake, Store.Rival } { assert Store.load("/a")? == "body of /a" }
+        // A restart is the one thing still recorded, so that the work before it can be crashed.
         Plot.restart()
-        assert Plot.calls().is_empty()
+        assert [c.op.clone() for c in Plot.calls()] == ["restart"]
     }
 }
 
@@ -275,6 +276,68 @@ test "attacks that break the same rule are listed together, and long runs are cu
     }
 }
 
+/// Two calls, with one between them unless the first is twisted `gone`. The rule breaks when the last is
+/// twisted `bad`, or `late` after the first was twisted `x`.
+priv fn pairs() -> Option<str> needs { Plot } {
+    let first = Plot.order("A.a", Moves { twist: ["x", "gone"] })
+    if first != (.Twist { twist: 1 }) { let _ = Plot.order("A.mid", Moves {}) }
+    let last = Plot.order("A.b", Moves { twist: ["bad", "late"] })
+    if last == (.Twist { twist: 0 }) || (first == (.Twist { twist: 0 }) && last == (.Twist { twist: 1 })) { .Some("bad end") } else { .None }
+}
+
+test "a longer attack that includes a shorter one for the same rule is counted, not listed" {
+    provide { Plot.Live } {
+        let r = assault("pairs", .{ depth: 2 }) { pairs() }
+        // The last of these hits the same call under another number.
+        assert [plan_text(f.plan) for f in r.findings] == ["3:twist:bad", "1:twist:x+3:twist:bad", "1:twist:x+3:twist:late", "1:twist:gone+2:twist:bad"]
+        let text = r.render()
+        assert text.contains("pairs: 3 calls, 8 attacks, 4 broke it\n")
+        assert text.contains("    replay with only: \"3:twist:bad\"\n    also broken by: \"1:twist:x+3:twist:late\"  A.a, A.b\n    and 2 longer attacks that include one of these\n")
+        assert text.count("also broken by") == 1
+    }
+}
+
+test "a rule broken by many attacks lists the first few and counts the rest" {
+    provide { Plot.Live } {
+        let r = assault("many", .{}) {
+            let twists = ["t$i" for i in 0..12u64]
+            if Plot.order("A.a", Moves { twist: twists }) is .Twist { .. } { .Some("twisted") } else { .None }
+        }
+        let text = r.render()
+        assert r.findings.len() == 12 && text.count("also broken by") == 8
+        assert text.contains("    also broken by: \"1:twist:t8\"  A.a\n    and 3 more, all in the report's `findings`\n")
+        assert !text.contains("longer") && !text.contains("NOT TRIED")
+    }
+}
+
+test "a report says when what broke a rule kept longer attacks from being tried" {
+    provide { Plot.Live } {
+        let deep = assault("pairs", .{ depth: 2 }) { pairs() }
+        assert deep.unextended == 1
+        assert deep.render().ends_with("  NOT TRIED: anything after the attack that broke a rule, such as a second attack or a power cut. Fix what broke, or check that rule last, and run again\n")
+        let flat = assault("pairs", .{}) { pairs() }
+        assert flat.unextended == 0 && !flat.render().contains("NOT TRIED")
+        // A cut that would have come after counts too, and one that came before doesn't.
+        let cut = assault("cut later", .{}) {
+            let (first, second, lose) = work_and_cut()
+            if first || second { .Some("twisted") } else if lose == "keep0" { .Some("kept") } else { .None }
+        }
+        assert cut.findings.len() == 3 && cut.unextended == 2
+        assert cut.render().contains("NOT TRIED: anything after the 2 attacks that broke a rule")
+        assert assault("replay", .{ depth: 2, only: "3:twist:bad" }) { pairs() }.unextended == 0
+    }
+}
+
+test "a reply that breaks off isn't called a request that never ran" {
+    provide { Plot.Live } {
+        let r = assault("body", .{ only: "2:refuse:BodyRead" }) {
+            let _ = Plot.order("Client.open(Get /a)", Moves { refuse: ["Connect"] })
+            if Plot.order("Client.read_body", Moves { refuse: ["BodyRead"] }) is .Refuse { .. } { .Some("half a reply") } else { .None }
+        }
+        assert r.render().contains("    call 1  Client.open(Get /a)\n    call 2  Client.read_body  <- broke off: the rest of the reply never came, reported BodyRead\n")
+    }
+}
+
 test "only replays a single attack" {
     provide { Plot.Live } {
         let r = assault("load", .{ only: "1:lie:Trouble.Busy" }) {
@@ -298,6 +361,25 @@ test "a replay that no longer fits the code says so, instead of passing" {
         }
         // A rule that is broken anyway isn't blamed on the attack.
         assert assault("bad", .{ only: "1:lie:Trouble.Busy" }) { let _ = twice(); .Some("bad") }.problem is .Some(.BrokenAlready { .. })
+    }
+}
+
+priv fn load_and_save() -> Option<str> needs { Plot } {
+    provide { Tally.Live, Store.Fake, Store.Rival } {
+        let _: Option<str> = try Store.load("/a")
+        let _: Option<Option<Vec<u8>>> = try Store.save("/a", [1])
+        .None
+    }
+}
+
+test "an error can be honest on one call and still lie on others" {
+    provide { Plot.Live } {
+        let tried = [assault("h", .{ honest: [h.clone()], skip: ["outage"] }) { load_and_save() }.attacks for h in ["Trouble.Busy", "Store.save:Trouble.Busy", "Store.load:Missing"]]
+        // `load` has five errors and `save` four. Each is refused with and lies about them all, and repeats.
+        assert assault("all", .{ skip: ["outage"] }) { load_and_save() }.attacks == 20 && tried == [18, 19, 19]
+        for typo in ["Store.save:Missing", "Store.sabe:Trouble.Busy"] {
+            assert assault("typo", .{ honest: [typo.clone()] }) { load_and_save() }.render().contains("can report \"$typo\"")
+        }
     }
 }
 
@@ -401,6 +483,28 @@ test "depth 2 crashes the recovery too, when the scene restarts twice" {
     }
 }
 
+test "a restart after the truce still has the work crashed" {
+    provide { Plot.Live } {
+        let reports = [assault("late restart", .{ skip: ["refuse", "lie", "repeat"] }) {
+            provide { Tally.Live, Store.Fake, Store.Rival } {
+                let _: Option<Option<Vec<u8>>> = try Store.save("/a", [1])
+                if late { Plot.truce() } else { Plot.restart() }
+                // After the truce, the crash is over.
+                Store.ping()
+                if late { Plot.restart() } else { Plot.truce() }
+                if Tally.seen() == ["ping"] { .Some("not saved") } else { .None }
+            }
+        } for late in [false, true]]
+        for r in reports {
+            assert [plan_text(f.plan) for f in r.findings] == ["1:crash"]
+            assert r.attacks == 1
+        }
+        // A restart with no run under way is still nothing.
+        Plot.restart()
+        provide { Plot.Live } { Plot.restart(); assert Plot.calls().is_empty() }
+    }
+}
+
 test "a scene that only restarts has nothing to attack" {
     provide { Plot.Live } {
         assert assault("idle", .{}) { Plot.restart(); .None }.problem is .Some(.NoCalls)
@@ -441,6 +545,23 @@ test "an outage ends at a restart, and in time for code that never gives up" {
         assert save_with(1) is .Some(_)
         Plot.restart()
         assert save_with(1) is .None
+    }
+}
+
+test "an outage ends with half the run's calls to go, however few of them it failed" {
+    provide { Plot.Live } {
+        Plot.begin([Strike { at: 1, attack: .Outage, fault: "Trouble.Busy" }], 1_000)
+        provide { Tally.Live, Store.Fake, Store.Rival } {
+            let tries: u64 = 0
+            // Each try takes 20 calls, so 100 failed tries would be 2,000.
+            while (try Store.save("/a", [1])) is .Err(_) {
+                tries += 1
+                for _ in 0..19u64 { Store.ping() }
+            }
+            // Call 1 leaves 999, and the outage half of those: it fails the saves up to call 481.
+            assert tries == 25
+            assert Plot.calls().len() == 501
+        }
     }
 }
 
@@ -698,6 +819,16 @@ test "different calls are noticed even when the attack still happens" {
             }
             assert leaky.render().contains("a second run with no attack went differently: this time, three runs in here.")
         }
+        // What the scene answered in the run that drifted is often the reason.
+        provide { Tally.Live } {
+            let early = assault("early", .{}) {
+                Tally.add("run")
+                if Tally.seen().len() == 2 { return .Some("the folder was taken") }
+                let _ = Plot.order("A.a", Moves { twist: ["x"] })
+                .None
+            }
+            assert early.render().contains("DRIFTED: \"1:twist:x\" went differently: call 1 was A.a, and this time there wasn't one. The scene answered \"the folder was taken\". A scene must")
+        }
     }
 }
 
@@ -935,6 +1066,10 @@ test "cuts can be skipped, and after an attack only losing everything is tried" 
             ([], ["1:twist:x", "2:twist:y", "3:cut:lost", "1:twist:x+3:cut:lost", "2:twist:y+3:cut:lost", "3:cut:keep0"]),
             (["A.a:cut"], ["1:twist:x", "2:twist:y", "3:cut:lost", "1:twist:x+3:cut:lost", "2:twist:y+3:cut:lost", "3:cut:keep0"]),
             (["cut"], ["1:twist:x", "2:twist:y"]),
+            // One kind of cut. `keep` is only found by a `lost` that broke nothing.
+            (["keep"], ["1:twist:x", "2:twist:y", "3:cut:lost", "1:twist:x+3:cut:lost", "2:twist:y+3:cut:lost"]),
+            (["A.b:lost", "power cut:keep0"], ["1:twist:x", "2:twist:y", "3:cut:lost", "1:twist:x+3:cut:lost", "2:twist:y+3:cut:lost"]),
+            (["lost"], ["1:twist:x", "2:twist:y"]),
         ]
         for (skip, expected) in cases {
             provide { Tally.Live } {

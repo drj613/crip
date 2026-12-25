@@ -16,6 +16,21 @@ test "code that never stops calling traps, before the truce and after it" {
     }
 }
 
+test "a trap for too many calls says which limit it was" {
+    provide { std.os.Libc, std.test.TrapChild, crip.Plot.Live } {
+        let (_, live) = std.test.child_report(|| {
+            crip.Plot.begin([], 10)
+            for _ in 0..11u64 { let _ = crip.Plot.order("A.b", crip.Moves {}) }
+        })?
+        assert live.contains("more_calls_than_max_calls__raise_it")
+        let (_, dead) = std.test.child_report(|| {
+            crip.Plot.begin([crip.Strike { at: 1, attack: .Crash }], 10)
+            for _ in 0..100_002u64 { let _ = crip.Plot.order("A.b", crip.Moves { refuse: ["Busy"] }) }
+        })?
+        assert dead.contains("too_many_calls_after_a_crash__skip_crash")
+    }
+}
+
 test "a finding or a problem fails the test, and nothing else does" {
     provide { std.os.Libc, std.test.TrapChild, crip.Plot.Live } {
         for (want, passes) in [("", true), ("BROKEN: refused", false), ("NOTHING ATTACKED", false)] {

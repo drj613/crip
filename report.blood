@@ -15,10 +15,13 @@ impl std.Show for Report {
 }
 
 /// The report as text: what broke, which attack did it, the calls around it, and how to replay it.
-/// Attacks that broke the same rule are listed together, with the calls of the first.
+/// Attacks that broke the same rule are listed together, with the calls of the first. A longer attack
+/// that includes a shorter one listed for the same rule is only counted, and so are those after the
+/// first few. `findings` has them all.
 pub fn Report.render(r: Report) -> str {
     let out = "crip: ${r.name}: ${count(r.calls, "call")}, ${count(r.attacks, "attack")}, ${r.findings.len()} broke it\n"
     if r.problem is .Some(p) { out.push("  ${problem_text(p)}\n") }
+    let marks: Vec<Vec<str>> = [marks_of(f) for f in r.findings]
     let seen: Vec<str> = []
     for i in 0..r.findings.len() {
         let f = r.findings[i]
@@ -27,12 +30,43 @@ pub fn Report.render(r: Report) -> str {
         out.push("  BROKEN: ${f.rule}\n")
         push_calls(mut out, f.calls)
         out.push("    replay with only: \"${plan_text(f.plan)}\"\n")
+        // The attacks that broke this rule and include no shorter one that did.
+        let own: Vec<u64> = [i]
+        let longer: u64 = 0
         for j in i + 1..r.findings.len() {
             let same = r.findings[j]
             if same.rule != f.rule { continue }
+            if own.any({ k => marks[k].len() < marks[j].len() && marks[k].all({ m => marks[j].contains(m) }) }) {
+                longer += 1
+                continue
+            }
+            own.push(j)
+            if own.len() > ALSO_SHOWN + 1 { continue }
             let hits = std.text.join([c.op.clone() for c in same.calls if c.hit.is_some()], ", ")
             out.push("    also broken by: \"${plan_text(same.plan)}\"  $hits\n")
         }
+        if own.len() > ALSO_SHOWN + 1 { out.push("    and ${own.len() - ALSO_SHOWN - 1} more, all in the report's `findings`\n") }
+        if longer > 0 { out.push("    and ${count(longer, "longer attack")} that include${if longer == 1 { "s" } else { "" }} one of these\n") }
+    }
+    if r.unextended > 0 {
+        out.push("  NOT TRIED: anything after ${if r.unextended == 1 { "the attack" } else { "the ${r.unextended} attacks" }} that broke a rule, such as a second attack or a power cut. Fix what broke, or check that rule last, and run again\n")
+    }
+    out
+}
+
+/// A rule's attacks listed after the first.
+priv const ALSO_SHOWN: u64 = 8
+
+/// Each attack of `f` by the call it hit and not that call's number, which an earlier attack can change:
+/// the second `Fs.read(/a)` refused with `EIO`.
+priv fn marks_of(f: Finding) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in f.plan {
+        if p.at == 0 || p.at > f.calls.len() { continue }
+        let op = f.calls[p.at - 1].op.clone()
+        let nth: u64 = 0
+        for i in 0..p.at - 1 { if f.calls[i].op == op { nth += 1 } }
+        out.push("$op#$nth:${one_text(Strike { at: 0, ..p.clone() })}")
     }
     out
 }
@@ -42,12 +76,13 @@ priv const SHORT_RUN: u64 = 16
 
 priv fn push_calls(mut out: str, calls: Vec<Call>) {
     let hidden: u64 = 0
+    let lost = if calls.len() > SHORT_RUN { lost_at(calls) } else { [] }
     for i in 0..calls.len() {
-        if calls.len() > SHORT_RUN && !near_hit(calls, i) { hidden += 1; continue }
+        if calls.len() > SHORT_RUN && !near_hit(calls, i) && !lost.contains(i) { hidden += 1; continue }
         if hidden > 0 { out.push("    ... ${count(hidden, "call")}\n") }
         hidden = 0
         out.push("    call ${i + 1}  ${calls[i].op}")
-        if calls[i].hit is .Some(hit) && !(hit.attack is .Cut) { out.push("  <- ${strike_text(hit, calls[i].moves)}") }
+        if calls[i].hit is .Some(hit) && !(hit.attack is .Cut) { out.push("  <- ${strike_text(hit, calls[i].op, calls[i].moves)}") }
         if calls[i].down { out.push("  <- never ran") }
         if !calls[i].note.is_empty() { out.push("  <- ${calls[i].note}") }
         out.push("\n")
@@ -62,11 +97,38 @@ priv fn near_hit(calls: Vec<Call>, i: u64) -> bool {
     false
 }
 
+/// The last two calls before each power cut that changed a file it lost, or one that was renamed to it,
+/// and the two calls after each of them. They show whether the file was flushed.
+priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for cut in 0..calls.len() {
+        if !(calls[cut].hit is .Some(hit) && hit.attack is .Cut) { continue }
+        for part in calls[cut].note.split(", ") {
+            let names: Vec<str> = [part.split(" is ")[0].split(" has ")[0].clone()]
+            let found: u64 = 0
+            let i = cut
+            while i > 0 && found < LOST_CALLS {
+                i -= 1
+                if calls[i].op == CUT { break }
+                let paths = paths_in(calls[i].op)
+                if !CHANGES.any({ op => calls[i].op.starts_with(op) }) || !paths.any({ p => names.contains(p) }) { continue }
+                found += 1
+                if paths.len() == 2 && names.contains(paths[1]) { names.push(paths[0].clone()) }
+                for j in i..std.num.min(i + 3, cut) { out.push(j) }
+            }
+        }
+    }
+    out
+}
+priv const LOST_CALLS: u64 = 2
+priv const CHANGES: Vec<str> = ["Fs.open", "Fs.write", "Fs.append", "Fs.create", "Fs.copy", "Fs.rename", "Fs.exchange", "Fs.remove", "Fs.truncate", "Fs.link", "Fs.symlink"]
+
 priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
 
-priv fn strike_text(s: Strike, moves: Moves) -> str {
+priv fn strike_text(s: Strike, op: str, moves: Moves) -> str {
     match s.attack {
-        .Refuse => "refused: never ran, reported ${s.fault}",
+        // The request ran and was answered. Only this read of the answer's body didn't.
+        .Refuse => if op == "Client.read_body" { "broke off: the rest of the reply never came, reported ${s.fault}" } else { "refused: never ran, reported ${s.fault}" },
         .Lie => if s.fault == moves.half { "failed halfway: half of it ran, then reported ${s.fault}" } else { "lied: it worked, but reported ${s.fault}" },
         .Twist => "twisted: ${s.fault}, which is allowed but easy to forget",
         .Repeat => "repeated: ran twice",

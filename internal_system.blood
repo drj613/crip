@@ -12,6 +12,22 @@ pub fn crip.internal.io_order(op: str, what: str, refuse: str, lie: str) -> Orde
     Plot.order(label(op, what), Moves { refuse: names(refuse), lie: names(lie) })
 }
 
+/// Like [[crip.internal.io_order]], for a call about a file. One that is `there` is never reported
+/// `NotFound`: only someone else could have taken it away, and that is for a `Meanwhile` to do.
+pub fn crip.internal.path_order(op: str, what: str, refuse: str, lie: str, there: bool) -> Order needs { Plot } {
+    sparing(label(op, what), names(refuse), if there { ["NotFound"] } else { [] }, Moves { lie: names(lie) })
+}
+
+/// Asks about a call that could report all of `refuse`, but none of `spared` this time. A refusal is
+/// still answered as a position in `refuse`.
+priv fn sparing(op: str, refuse: Vec<str>, spared: Vec<str>, moves: Moves) -> Order needs { Plot } {
+    let left = [f.clone() for f in refuse if !spared.contains(f)]
+    match Plot.order(op, Moves { refuse: left.clone(), spared: [f.clone() for f in refuse if spared.contains(f)], ..moves.clone() }) {
+        .Refuse { fault } => .Refuse { fault: refuse.index_of(left[fault]) ?? 0 },
+        o => o,
+    }
+}
+
 priv fn label(op: str, what: str) -> str { if what.is_empty() { op.clone() } else { "$op($what)" } }
 
 /// The last attack to hit `op` since the program last started or `until` was last called, or `""`. Some
@@ -130,11 +146,34 @@ priv const RUN_LIE: str = "EIO"
 priv fn run_lies(cmd: std.sys.Command) -> str { if cmd.timeout_ns > 0 { "${RUN_LIE},TimedOut" } else { RUN_LIE.clone() } }
 
 pub fn crip.internal.run_order(cmd: std.sys.Command) -> Order needs { Plot } {
-    Plot.order("Process.run_status(${cmd.program})", Moves {
-        refuse: names(RUN_REFUSE),
+    let program = "Process.run_status(${cmd.program})"
+    // A program that has run is still there, and still allowed, the next time.
+    let ran = !Plot.truced() && Plot.past([program.clone()]).any({ c =>
+        c.op.starts_with(program) && !c.down && !(c.hit is .Some(p) && (p.attack is .Refuse || p.attack is .Outage || p.attack is .Crash))
+    })
+    sparing(run_label(program, cmd), names(RUN_REFUSE), if ran { ["NotFound", "Denied"] } else { [] }, Moves {
         lie: names(run_lies(cmd)),
         twist: ["exit_1", "killed"],
     })
+}
+/// `Process.run_status(git) status`: the program, and its first argument that reads as a subcommand.
+/// The other arguments can hold secrets, or temporary paths that differ from run to run. So can a word
+/// right after an option, as in `--password hunter`, unless the option is one like `--no-pager`.
+priv fn run_label(program: str, cmd: std.sys.Command) -> str {
+    for i in 0..cmd.args.len() {
+        let value = i > 0 && cmd.args[i - 1].starts_with("-") && !cmd.args[i - 1].starts_with("--no-")
+        if is_word(cmd.args[i]) && !value { return "$program ${cmd.args[i]}" }
+    }
+    program.clone()
+}
+/// Whether `arg` is a few small letters, with `-` or `_` between them.
+priv fn is_word(arg: str) -> bool {
+    if arg.is_empty() || arg.len() > 20 || arg.byte(0) < 97 { return false }
+    for i in 0..arg.len() {
+        let c = arg.byte(i)
+        if !(c >= 97 && c <= 122) && c != 45 && c != 95 { return false }
+    }
+    true
 }
 pub fn crip.internal.run_refused(cmd: std.sys.Command, fault: u64) -> std.sys.IoError {
     crip.internal.io_fault(RUN_REFUSE, fault, cmd.program)
@@ -155,6 +194,18 @@ pub fn crip.internal.run_killed(move out: std.sys.Output) -> std.sys.Output {
 // --- Fs
 
 pub fn crip.internal.os_name(path: std.path.OsPath) -> str { path.to_str_lossy() }
+
+/// What a report calls a rename: `/a -> /b`.
+pub fn crip.internal.both(from: str, to: str) -> str { "$from$ARROW$to" }
+priv const ARROW: str = " -> "
+/// The files a call names: `/a` and `/b` for `Fs.rename(/a -> /b)`, and none for `Fs.close`.
+priv fn paths_in(op: str) -> Vec<str> {
+    let parts = op.split("(")
+    if parts.len() < 2 || !op.ends_with(")") { return [] }
+    let inside = std.text.join(parts[1..].to_vec(), "(")
+    let named: str = inside[0..inside.len() - 1].clone()
+    named.split(ARROW)
+}
 
 /// Renaming can cross from one disk to another only when the folder changes.
 pub fn crip.internal.rename_refusals(from: str, to: str) -> str {
@@ -217,8 +268,8 @@ pub fn crip.internal.read_order(op: str, max: u64) -> Order needs { Plot } {
     Plot.order(op, Moves { refuse: ["EIO"], twist: ["short"] })
 }
 
-pub fn crip.internal.text_order(path: str) -> Order needs { Plot } {
-    Plot.order("Fs.read_text($path)", Moves { refuse: ["NotFound", "Denied", "EIO", "Malformed"] })
+pub fn crip.internal.text_order(path: str, there: bool) -> Order needs { Plot } {
+    sparing("Fs.read_text($path)", ["NotFound", "Denied", "EIO", "Malformed"], if there { ["NotFound"] } else { [] }, Moves {})
 }
 /// Whether the refusal is `Malformed`, which isn't an `IoError`.
 pub fn crip.internal.text_garbled(fault: u64) -> bool { fault == 3 }
