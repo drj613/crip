@@ -56,3 +56,15 @@ test "a scene can be a function that several tests share" {
         }
     }
 }
+
+test "the keyed retry gets the order paid when the first try times out" {
+    provide { crip.Plot.Live } {
+        for plan in ["1:refuse:Timeout", "1:lie:Timeout"] {
+            provide { Payments.Fake, Payments.Rival } {
+                crip.Plot.begin(crip.parse_plan(plan) ?? [], 10)
+                pay_keyed("order-1", 4_999)?
+                assert Payments.taken("order-1") == 1
+            }
+        }
+    }
+}

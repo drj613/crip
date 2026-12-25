@@ -47,6 +47,21 @@ test "a payment that records its id is paid once, even when its second try is at
     }
 }
 
+test "a payment that records its id is made, even when its first try fails" {
+    provide { crip.Plot.Live } {
+        for plan in ["", "1:refuse:Busy", "3:refuse:Timeout", "5:refuse:Connection", "5:lie:Timeout"] {
+            crip.Plot.begin(crip.parse_plan(plan) ?? [], 100)
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+                sql.exec_script(TABLES)?
+                provide { foe.Db } { pay_once("t1")? }
+                assert plan.is_empty() || crip.Plot.calls().any({ c => c.hit is .Some(_) })
+                assert sql"SELECT cents FROM account WHERE id = 1".scalar<i64>()? == 90
+                assert audit() is .None
+            }
+        }
+    }
+}
+
 test "a transaction that loses its connection is over, and one that finds a lock isn't" {
     provide { crip.Plot.Live } {
         for (fault, after) in [("Connection", "Transaction"), ("Timeout", "Transaction"), ("Busy", "fine")] {
@@ -60,6 +75,34 @@ test "a transaction that loses its connection is over, and one that finds a lock
                 // The next transaction starts afresh.
                 sql.Db.commit(sql.Db.begin(.Deferred)?)?
             }
+        }
+    }
+}
+
+test "a transaction that is over stays over whatever else fails, until a truce" {
+    provide { crip.Plot.Live } {
+        crip.Plot.begin(crip.parse_plan("2:refuse:Connection+3:refuse:Timeout") ?? [], 100)
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+            let id = sql.Db.begin(.Deferred)?
+            assert (try sql.Db.run(.In(id), .Exec, "CREATE TABLE a(n INTEGER)", [], 0)) is .Err(.Connection)
+            assert (try sql.Db.begin(.Deferred)) is .Err(.Timeout)
+            assert (try sql.Db.commit(id)) is .Err(.Transaction)
+            crip.Plot.truce()
+            sql.Db.commit(id)?
+        }
+    }
+}
+
+priv layer Nobody: crip.Meanwhile { fn act() {} }
+
+test "someone else going first doesn't end a transaction" {
+    provide { crip.Plot.Live, Nobody, crip.Plot.Shared } {
+        crip.Plot.begin(crip.parse_plan("2:meanwhile") ?? [], 100)
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
+            let id = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(id), .Exec, "CREATE TABLE a(n INTEGER)", [], 0)?
+            assert crip.Plot.calls()[1].hit is .Some(_)
+            sql.Db.commit(id)?
         }
     }
 }
@@ -340,5 +383,26 @@ test "only a request that changes something can lose its reply" {
             ("Client.open(Delete $url)", 2, 2),
             ("Client.execute_all(0 requests)", 0, 0),
         ]
+    }
+}
+
+priv fn blame(e: http.ClientError) -> str {
+    match e {
+        .Request { method, kind, .. } => "$method ${if kind is .Timeout { phase } { "$phase" } else { "other" }}",
+        _ => "other",
+    }
+}
+
+test "a request that times out says which one it was, and what it was waiting for" {
+    provide { crip.Plot.Live } {
+        // Reading a body doesn't say which request it answers.
+        for (plan, about) in [("1:refuse:Timeout", "Method.Post TimeoutPhase.Connect"), ("1:lie:Timeout", "Method.Post TimeoutPhase.Header"), ("2:refuse:Timeout", " TimeoutPhase.Idle")] {
+            crip.Plot.begin(crip.parse_plan(plan) ?? [], 100)
+            provide { http.Client.Stub(.empty()), foe.Client } {
+                http.ClientStubCtrl.on_post("/a", 200, "ok")
+                let said = match try http.Client.execute(http.ClientRequest.post("https://x.test/a")) { .Ok(_) => "worked", .Err(e) => blame(e) }
+                assert said.ends_with(about)
+            }
+        }
     }
 }
