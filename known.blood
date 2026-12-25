@@ -1,0 +1,55 @@
+/// What crip's own rivals can do, so that one list of `honest` or `skip` can serve several scenes.
+namespace crip
+
+/// A service crip has a rival for: the operations it attacks, the errors they report and their twists.
+priv struct Known {
+    priv service: str,
+    priv ops: str,
+    priv errors: str = "",
+    priv twists: str = "",
+}
+
+priv const KNOWN: Vec<Known> = [
+    .{ service: "Env", ops: "var", twists: "unset,empty" },
+    .{ service: "Process", ops: "run_status,self_path,kill", errors: "NotFound,Denied,EMFILE,EIO,TimedOut,ESRCH,EPERM", twists: "exit_1,killed" },
+    .{
+        service: "Fs",
+        ops: "read_text,read_some,read_some_max,write_all,write_at,rename,rename_os,exchange,lock,read,read_into,read_into_os,write,write_os,list,list_lossless,stat,stat_os,stat_follow_os,stat_fd,size,exists,exists_os,read_link,resolve,remove,remove_os,remove_tree,create_dir_mode,create_dir_mode_os,make_dir_all,link_os,symlink,copy_file_with,open,open_mode_os,sync,sync_dir_os,read_at,truncate,mmap_ro_os,mmap_ro_fd,mmap_shm_ro_fd,set_times,set_times_nofollow,set_times_fd,close",
+        errors: "NotFound,Denied,Exists,Malformed,WouldBlock,EIO,ENOSPC,EMFILE,EXDEV,ENOMEM,EPERM",
+        twists: "short",
+    },
+    .{
+        service: "Net",
+        ops: "send,send_from,send_vectored2,send_to,recv_upto,local_addrs,socket,listen,connect,connect_start,connect_finish,connect_fd,shutdown_write,bind,join_multicast_v4,set_mark,accept,accept_nonblocking,close",
+        errors: "BrokenPipe,TimedOut,Denied,WouldBlock,ECONNRESET,ECONNREFUSED,ECONNABORTED,ENETUNREACH,EHOSTUNREACH,EADDRINUSE,EADDRNOTAVAIL,ENOTCONN,EMFILE,EIO",
+        twists: "short,closed,lost,offline",
+    },
+    .{ service: "Unix", ops: "listen,listen_with_mode,connect,accept,pair,pair_nonblocking,peer", errors: "NotFound,Denied,EADDRINUSE,ECONNREFUSED,ECONNABORTED,EMFILE,ENOTCONN" },
+    .{ service: "Stdio", ops: "read_in,read_in_max,write_out,write_err_bytes,write_err_bytes_no_sigpipe,is_tty", errors: "BrokenPipe,EIO,ENOSPC", twists: "short,closed,flipped" },
+    .{ service: "Clock", ops: "now,wall,sleep,zone_offset", errors: "NotFound", twists: "pause,oversleep,set_back,set_ahead" },
+    .{ service: "Random", ops: "bytes", errors: "EIO" },
+    .{ service: "Dns", ops: "resolve", errors: "NotFound,TemporaryFailure,ServerFailure", twists: "dead_first" },
+    .{ service: "Poll", ops: "open,register,wait,close", errors: "EMFILE,ENOMEM,ENOSPC,EIO", twists: "early" },
+    .{ service: "Signals", ops: "open,try_recv,wait,close", errors: "EMFILE,EIO", twists: "none" },
+    .{ service: "Tty", ops: "winsize,raw_mode,restore", errors: "ENOTTY,EIO", twists: "zero" },
+    .{ service: "TlsRoots", ops: "system_roots", errors: "NotFound,Denied" },
+    .{ service: "Caps", ops: "query", twists: "no,denied" },
+    .{ service: "HostTelemetry", ops: "sample", twists: "no_signal,throttled" },
+    .{ service: "Log", ops: "enabled,begin_span", twists: "flipped,none" },
+    .{ service: "Db", ops: "exec_script,begin,commit,rollback,run,run_batch,run_savepoint", errors: "Connection,Busy,Timeout" },
+    .{ service: "Client", ops: "open,read_body,execute_all", errors: "Connect,Timeout,Transport,BodyRead", twists: "short" },
+]
+
+/// Whether crip knows an entry of `honest` or `skip` although no call in this scene fits it: `name` has to be
+/// one the service reports, or with `any`, one it doesn't have to. `call` is `Fs.list` or `Fs`. When it is
+/// empty, the scene has to use the service, or a mistake in the name of your own error could pass for one
+/// of these.
+priv fn is_known(call: str, name: str, any: bool, twists: bool, calls: Vec<Call>) -> bool {
+    let parts = call.split(".")
+    KNOWN.any({ k =>
+        let fits = any || names(k.errors).contains(name) || (twists && names(k.twists).contains(name))
+        let used = if call.is_empty() { calls.any({ c => service_of(c.op) == k.service }) }
+            else { parts[0] == k.service && (parts.len() == 1 || (parts.len() == 2 && names(k.ops).contains(parts[1]))) }
+        fits && used
+    })
+}

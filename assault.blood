@@ -45,7 +45,8 @@ pub enum Problem {
     NothingToAttack { calls: u64 },
     /// No call matched `Options.target`.
     NoTarget { text: str },
-    /// No call in the untouched run can report this name from `Options.honest` or `Options.skip`.
+    /// No call in the untouched run can report this name from `Options.honest` or `Options.skip`, and it
+    /// isn't one that crip's own rivals use elsewhere.
     NoSuchFault { name: str },
     /// `Options.only` isn't an attack.
     BadReplay { text: str },
@@ -397,20 +398,21 @@ priv fn skip_parts(entry: str) -> (str, str) {
     (std.text.join(parts[0..parts.len() - 1].to_vec(), ":"), name)
 }
 
-/// The first name in `honest` or `skip` that none of `calls` offers, most likely a typo.
+/// The first name in `honest` or `skip` that none of `calls` offers and crip doesn't know, most likely a typo.
 priv fn unknown_name(options: Options, calls: Vec<Call>) -> Option<str> {
     for entry in options.honest {
         let (call, name) = skip_parts(entry)
-        if !calls.any({ c => c.op.contains(call) && (c.moves.refuse.contains(name) || c.moves.lie.contains(name) || c.moves.spared.contains(name)) }) { return .Some(entry.clone()) }
+        let offered = calls.any({ c => c.op.contains(call) && (c.moves.refuse.contains(name) || c.moves.lie.contains(name) || c.moves.spared.contains(name)) })
+        if !offered && !is_known(call, name, false, false, calls) { return .Some(entry.clone()) }
     }
     for entry in options.skip {
         let (call, name) = skip_parts(entry)
-        // A kind of attack or of power cut is no typo, even where no call is open to it.
-        let kind = attack_named(name) is .Some(_) || is_cut(name) || cut_kind(name) == name
+        // A kind of attack, crash or power cut is no typo, even where no call is open to it.
+        let kind = attack_named(name) is .Some(_) || is_cut(name) || cut_kind(name) == name || is_part(name)
         let known = calls.any({ c =>
             c.op.contains(call) && (kind || c.moves.spared.contains(name) || all_attacks(c, 1, false).any({ a => name == a.fault || name == attack_name(a.attack) }))
         })
-        if !known { return .Some(entry.clone()) }
+        if !known && !is_known(call, name, kind, true, calls) { return .Some(entry.clone()) }
     }
     .None
 }

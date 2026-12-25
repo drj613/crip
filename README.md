@@ -324,6 +324,10 @@ crip: withdraw: 2 calls, 4 attacks, 1 broke it
 `skip` is for what can't happen at all. `honest` is for an error that can happen, but only when the call
 really didn't.
 
+Scenes can share one list. An entry that no call in a scene fits is fine if crip's own rivals use it:
+`"Fs.stat:NotFound"` or `"Fs:NotFound"` in any scene, and just `"NotFound"` in one that uses `Fs`. For your
+own services crip can't tell an unused name from a typo, so that fails.
+
 Blood stops a test after 30 seconds, and then there is no report. `depth: 2` on a scene with many calls
 can take longer: give `blood test` a `--timeout`, pick calls with `target`, or lower `max_runs`.
 
@@ -348,7 +352,7 @@ the worst rule first, and run again.
 
 `assert_survived` also fails when nothing was attacked, whether because no call went through a rival or
 because `skip`, `target` and `depth` left nothing to try, when a rule was broken before any attack,
-when attacks were left untried, when `honest` or `skip` names something no call can report, when `only`
+when attacks were left untried, when `honest` or `skip` has a name that looks like a typo, when `only`
 names an attack the code no longer has a call for, and when a scene made different calls from one run to
 the next. To check that last one, it makes the untouched run a second time at the end.
 
