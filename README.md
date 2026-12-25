@@ -21,7 +21,7 @@ crip: naive checkout: 1 call, 5 attacks, 2 broke it
 In your project:
 
 ```sh
-blood pkg add github:drj613/crip@v0.5.0
+blood pkg add github:drj613/crip@v0.6.0
 ```
 
 It needs no capabilities. To try the examples here, clone this repository and run `blood pkg fetch`,
