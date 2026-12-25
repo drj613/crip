@@ -191,7 +191,8 @@ priv fn strike_text(s: Strike, op: str, moves: Moves) -> str {
         .Repeat => "repeated: ran twice",
         .Crash => if s.fault == "half" { "crashed: half of it ran, then nothing until the restart" } else if !s.fault.is_empty() { "crashed: part of it ran, then nothing until the restart" } else { "crashed: nothing runs until the restart" },
         .Outage => if !shut_by(s, moves).is_empty() {
-            "outage: never ran, and reports ${s.fault} for all in the folder ${steady(moves.shut)} from now on"
+            let folder = steady(moves.shut)
+            "outage: never ran, and reports ${s.fault} for ${if moves.shut_itself { "$folder and all in it" } else { "all in the folder $folder" }} from now on"
         } else if s.calls > 0 {
             "outage: never ran, and reports ${s.fault} ${s.calls} times"
         } else {
