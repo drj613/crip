@@ -154,7 +154,7 @@ priv fn near_hit(calls: Vec<Call>, i: u64) -> bool {
     false
 }
 
-/// The last two calls before each power cut that changed a file it lost, or one that was renamed to it,
+/// The last few calls before each power cut that changed a file it lost, or one that was renamed to it,
 /// and the two calls after each of them. They show whether the file was flushed.
 priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -177,7 +177,7 @@ priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
     }
     out
 }
-priv const LOST_CALLS: u64 = 2
+priv const LOST_CALLS: u64 = 3
 priv const CHANGES: Vec<str> = ["Fs.open", "Fs.write", "Fs.append", "Fs.create", "Fs.copy", "Fs.rename", "Fs.exchange", "Fs.remove", "Fs.truncate", "Fs.link", "Fs.symlink"]
 
 priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
@@ -190,7 +190,9 @@ priv fn strike_text(s: Strike, op: str, moves: Moves) -> str {
         .Twist => "twisted: ${s.fault}, which is allowed but easy to forget",
         .Repeat => "repeated: ran twice",
         .Crash => if s.fault == "half" { "crashed: half of it ran, then nothing until the restart" } else if !s.fault.is_empty() { "crashed: part of it ran, then nothing until the restart" } else { "crashed: nothing runs until the restart" },
-        .Outage => if s.calls > 0 {
+        .Outage => if !shut_by(s, moves).is_empty() {
+            "outage: never ran, and reports ${s.fault} for all in the folder ${steady(moves.shut)} from now on"
+        } else if s.calls > 0 {
             "outage: never ran, and reports ${s.fault} ${s.calls} times"
         } else {
             "outage: never ran, and reports ${s.fault} from now on"

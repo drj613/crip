@@ -80,7 +80,7 @@ test "a power cut finds each missing flush, and nothing wrong with a save that h
             // Once a cut alone breaks it, cuts after a refusal or a lie aren't tried.
             assert !r.findings.any({ f => f.plan.len() == 2 && !(e.0 is .FlushRetried) && !(f.plan[0].attack is .Crash) })
             if e.0 is .FlushRetried {
-                assert r.render().contains("call 4  Fs.sync(3)  <- answered, but saved nothing: the failed flush had already lost it")
+                assert r.render().contains("call 4  Fs.sync(/d/b)  <- answered, but saved nothing: the failed flush had already lost it")
                 assert r.render().contains("call 8  power cut  <- /d/a is empty")
             }
         }
@@ -106,8 +106,8 @@ test "a long report on a power cut shows the calls that wrote and renamed what w
         assert r.render().contains("  BROKEN: settings are \"\"
     ... 10 calls
     call 11  Fs.open(/d/b)
-    call 12  Fs.write_all
-    call 13  Fs.close
+    call 12  Fs.write_all(/d/b)
+    call 13  Fs.close(/d/b)
     call 14  Fs.rename(/d/b -> /d/a)
     call 15  Fs.sync_dir_os(/d)
     call 16  Fs.exists(/d/other)
@@ -326,7 +326,7 @@ test "a lost temporary file has the same name in the report's note as in its cal
         let text = r.render()
         assert text.contains("power cut  <- /d/.a.blood-tmp-* is empty") || text.contains("power cut  <- /d/.a.blood-tmp-* is gone")
         // Found again in a long run only because both names are the same.
-        assert text.contains("    call 1  Fs.open(/d/.a.blood-tmp-*)\n    call 2  Fs.write_all\n")
+        assert text.contains("    call 1  Fs.open(/d/.a.blood-tmp-*)\n    call 2  Fs.write_all(/d/.a.blood-tmp-*)\n")
     }
 }
 

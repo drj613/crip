@@ -68,6 +68,9 @@ pub struct Moves {
     /// Errors left out of `refuse` because they can't happen this time, such as `NotFound` for a file
     /// that is there. `Options.skip` and `Options.honest` may still name them.
     pub spared: Vec<str> = [],
+    /// The folder that has to be off limits before this call can report `Denied`, or `""`. Everything else
+    /// in it is then off limits too, so `Denied` is only tried as an outage of the whole folder.
+    pub shut: str = "",
 }
 
 /// One call a rival saw: the operation, how it could be attacked, and the attack that hit it.
@@ -99,6 +102,8 @@ pub enum Order { Pass, Refuse { fault: u64 }, Lie { fault: u64 }, Twist { twist:
 priv struct Down {
     priv op: str,
     priv fault: str,
+    /// The folder it is about, as in [[Moves]] `shut`.
+    priv shut: str,
     /// Calls it may still fail before it ends by itself, so that code which retries until it works
     /// isn't stuck forever.
     priv left: u64,
@@ -130,6 +135,8 @@ priv struct PlotState {
     /// Calls made since the truce.
     priv truce_calls: u64,
     priv outages: Vec<Down>,
+    /// What rivals asked to `remember`.
+    priv memory: Map<str, str>,
 }
 
 /// Decides each call's fate and records it. Provide `crip.Plot.Live` around every assault.
@@ -168,11 +175,16 @@ pub shareable service Plot {
     /// The attack under way, as `Options.only` takes it, or `no attack`. A trap ends the whole
     /// test, so `dbg(crip.Plot.plan())` as a scene's first line shows which attack caused it.
     fn plan() -> str
+    /// Keeps `value` under `key` until the next run begins, or forgets it when `value` is empty. For what a
+    /// rival has to know about earlier calls, such as which file a descriptor belongs to.
+    fn remember(_key: str, _value: str) {}
+    /// Every key that starts with `prefix`, and what is kept under it.
+    fn recall(_prefix: str) -> Vec<(str, str)> { [] }
 }
 
 pub layer Plot.Live: Plot {
     let state: std.sync.Shared<std.sync.Mutex<PlotState>> =
-        std.sync.Shared.new_mutex(PlotState { plan: [], calls: [], max_calls: 0, truce: true, given: 0, live_calls: 0, dead: false, dead_calls: 0, truce_calls: 0, outages: [] })
+        std.sync.Shared.new_mutex(PlotState { plan: [], calls: [], max_calls: 0, truce: true, given: 0, live_calls: 0, dead: false, dead_calls: 0, truce_calls: 0, outages: [], memory: Map.new() })
 
     fn begin(plan: Vec<Strike>, max_calls: u64) {
         state.with_mutex { s =>
@@ -185,6 +197,7 @@ pub layer Plot.Live: Plot {
             s.dead = false
             s.truce_calls = 0
             s.outages = []
+            s.memory = Map.new()
         }
     }
     fn order(op: str, moves: Moves) -> Order {
@@ -257,6 +270,12 @@ pub layer Plot.Live: Plot {
     fn plan() -> str {
         state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }
     }
+    fn remember(key: str, value: str) {
+        state.with_mutex { s => if value.is_empty() { let _ = s.memory.remove(key) } else { let _ = s.memory.insert(key.clone(), value.clone()) } }
+    }
+    fn recall(prefix: str) -> Vec<(str, str)> {
+        state.with_mutex { s => [(k.clone(), s.memory.get_cloned(k) ?? "") for k in s.memory.keys_view() if k.starts_with(prefix)] }
+    }
 }
 
 /// Someone else who uses the same service as the code under test: another customer, a second worker, a
@@ -309,7 +328,7 @@ priv fn next_order(mut s: PlotState, op: str, moves: Moves) -> Order {
     }
     if hit is .Some(p) {
         if p.attack is .Crash { s.dead = true; s.dead_calls = 0 }
-        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), left: if p.calls > 0 { p.calls - 1 } else { OUTAGE_CALLS }, until: s.live_calls + (s.max_calls - s.live_calls) / 2 }) }
+        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), shut: shut_by(p, moves), left: if p.calls > 0 { p.calls - 1 } else { OUTAGE_CALLS }, until: s.live_calls + (s.max_calls - s.live_calls) / 2 }) }
     }
     s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit, down })
     order
@@ -340,7 +359,9 @@ priv fn outage_order(mut s: PlotState, op: str, moves: Moves) -> Order {
 priv fn outage_of(s: PlotState, op: str, moves: Moves) -> Option<u64> {
     for i in 0..s.outages.len() {
         let down = s.outages[i]
-        if down.left > 0 && s.live_calls <= down.until && lasts_until(down.op, down.fault, op, moves) { return .Some(i) }
+        if down.left == 0 || s.live_calls > down.until { continue }
+        let stops = if down.shut.is_empty() { lasts_until(down.op, down.fault, op, moves) } else { shuts(down.shut, op, moves) }
+        if stops { return .Some(i) }
     }
     .None
 }
@@ -349,6 +370,21 @@ priv fn outage_of(s: PlotState, op: str, moves: Moves) -> Option<u64> {
 /// one file says nothing about the next, so most errors last only for the very same call.
 priv fn lasts_until(began: str, fault: str, op: str, moves: Moves) -> bool {
     moves.refuse.contains(fault) && !is_answer(fault) && (began == op || (is_trouble(fault) && service_of(began) == service_of(op)))
+}
+
+/// The folder that `p` puts off limits, or `""` when it isn't about one.
+priv fn shut_by(p: Strike, moves: Moves) -> str {
+    if p.attack is .Outage && p.fault == "Denied" { moves.shut.clone() } else { "" }
+}
+
+/// Whether a call to `op` finds `folder` off limits: it is about something in it, or needs to list it.
+priv fn shuts(folder: str, op: str, moves: Moves) -> bool {
+    moves.refuse.contains("Denied") && service_of(op) == "Fs"
+        && paths_in(op).any({ p => is_inside(folder, p) || ((op.starts_with("Fs.list") || op.starts_with("Fs.remove_tree")) && std.path.normalize(p) == folder) })
+}
+priv fn is_inside(folder: str, path: str) -> bool {
+    let p = std.path.normalize(path)
+    if folder == "." { !p.starts_with("/") && p != "." } else if folder == "/" { p.starts_with("/") && p != "/" } else { p.starts_with("$folder/") }
 }
 
 /// `Fs` for `Fs.write(/a.txt)`.
