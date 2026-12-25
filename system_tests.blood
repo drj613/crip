@@ -1135,6 +1135,53 @@ test "only the numbers in names that Blood makes up are left out" {
     }
 }
 
+priv shareable service Names { fn next() -> str }
+priv layer Names.Counted: Names needs { Plot } {
+    fn next() -> str { "job-${Plot.fresh()}" }
+}
+
+test "names a program makes up are new within a run, and the same in every run" {
+    provide { Plot.Live } {
+        let r = crip.assault("jobs", .{}) {
+            provide { std.sys.MemFs, Names.Counted } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                provide { Foe.Fs } { for _ in 0..2 { let _: Option<()> = try std.sys.Fs.create_dir_mode("/d/${Names.next()}", 448) } }
+                Plot.truce()
+                if (std.sys.Fs.list("/d") ?? []).len() > 2 { .Some("too many") } else { .None }
+            }
+        }
+        r.assert_survived()
+        assert [c.op.clone() for c in Plot.calls()] == ["Fs.create_dir_mode(/d/job-1)", "Fs.create_dir_mode(/d/job-2)"]
+    }
+}
+
+/// Saves in place of the old settings, then clears away the backup. Whether a failure to do that counts as
+/// one is the mistake.
+priv fn save_and_tidy(text: str, strict: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.copy_file_with("/d/a", "/d/backup", .{})?
+    save_aside(text, false)?
+    if strict { std.sys.Fs.remove("/d/backup")? } else { std.sys.Fs.remove("/d/backup") ?? () }
+}
+
+test "the rule that what failed changed nothing finds work that fails after its change" {
+    provide { Plot.Live } {
+        for strict in [true, false] {
+            let r = crip.assault("save", .{ skip: ["lie"] }) {
+                provide { std.sys.MemFs } {
+                    std.sys.Fs.make_dir_all("/d") ?? ()
+                    std.sys.Fs.write("/d/a", raw("old!")) ?? ()
+                    let failed = provide { Foe.Fs } { (try save_and_tidy("new!", strict)) is .Err(_) }
+                    Plot.restart()
+                    Plot.truce()
+                    let text = std.sys.Fs.read_text("/d/a") ?? ""
+                    if failed && !Plot.crashed() && text != "old!" { .Some("said it failed, but it saved") } else { settings_rule() }
+                }
+            }
+            if strict { assert [f.rule.clone() for f in r.findings if f.plan[0].attack is .Refuse] == ["said it failed, but it saved"] } else { r.assert_survived() }
+        }
+    }
+}
+
 test "random bytes differ from call to call, even over a fake" {
     provide { Plot.Live, std.sys.Random.Fixed, Foe.Random } {
         Plot.begin([], 100)
