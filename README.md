@@ -77,6 +77,11 @@ test "checkout never charges twice" {
   expected, shows it.
 - A rule that counts, such as "exactly 3 requests", breaks for correct code too: in an outage the
   later ones are never sent. Count at most, or only what was said to have worked.
+- Check both "it said saved, so it's there" and "it said it failed, so nothing changed". The second finds
+  work that fails after its change is made, as when clearing up goes wrong. After a `lie` no code can know
+  better, so give that rule a scene with `skip: ["lie"]`.
+- When you fix something, run the whole scene again, not only the replay. A first fix often misses a case
+  close to the one that was found.
 
 A scene can be a function, shared by several tests. It lists what it needs, and each test provides the
 fakes:
@@ -188,7 +193,7 @@ Writing a second file and renaming it over the first survives them all.
   before the truce if you want that attacked as well. A restart after the truce works too: the work is
   crashed, and nothing after it is attacked.
 - Your code sees a crash as an error from every call, and what it answers then means nothing. For a rule
-  like "it said saved, so it's there", check `!crip.Plot.crashed()` first.
+  like "it said saved, so it's there", or its opposite, check `!crip.Plot.crashed()` first.
 - Calls that can't fail but do answer something, such as `debit() -> u64`, still run after a crash, and so
   does closing. Nor is a crash ever placed at one, so work left half done just before it isn't found. If
   the real call can fail, declare its error.
@@ -260,6 +265,9 @@ then run it again.
 - `SimDisk` always keeps new folders, and either all or none of the changed names in one folder. It counts
   a sync with `.Ordered` as flushed. Leave its `ordered_volatile` fault off, or `power_cut` traps, and
   `subsector_tear` too, or cuts named `zero` do something else.
+- Files written by C code or by another program aren't on the simulated disk, so no cut reaches them. Try
+  those by hand: keep the files on a mounted disk image (`mount -o loop`), copy the image while it is still
+  mounted, then mount the copy and see what is there.
 - A folder removed or renamed without flushing the one around it can come back. crip looks for that only
   when it was done through a rival.
 - A cut counts as one attack towards `depth` only for what comes after it. With `depth: 2` and a second
@@ -405,7 +413,11 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 | `HostTelemetryRival` | The host reveals nothing (`no_signal`) or is throttling you (`throttled`). |
 | `LogRival` | Logging is on when it was off, or the reverse (`flipped`). A span isn't recorded (`none`). |
 
-- **Use fakes only.** A lie about a real delete really deletes.
+- **Use fakes.** A lie about a real delete really deletes. If the code needs real folders, because it runs
+  real programs, give each scene one of its own. Delete it and set it up again at the start of every run,
+  before you provide the rival.
+- A change that was made but reported failed (`lie` with `EIO`) is what a network disk does. On a local one
+  it hardly happens, least of all when making a folder: `honest: ["Fs.make_dir_all:EIO"]` leaves that out.
 - A bundle such as `std.sys.Host` can't share a `provide` with a layer that replaces part of it. Provide
   the bundle first, then the fakes and rivals in a second `provide` inside it.
 - `MemFs` and `Random.Fixed` repeat the same temporary names and bytes. Under `FsRival` and `RandomRival`
@@ -535,6 +547,18 @@ priv layer Mail.Rival: post.Mail needs { post.Mail, crip.Plot } {
 }
 ```
 
+The same goes for a service of your own that answers with an error code and declares no errors, as one in
+front of C code often does. The derive can't know which answer means failure, so say it:
+
+```blood
+priv layer Device.Rival: Device needs { Device, crip.Plot } {
+    fn flush(fd: i32) -> i32 {
+        if crip.Plot.order("Device.flush", .{ refuse: ["EIO"] }) is .Refuse { .. } { -1 } else { Device.flush(fd) }
+    }
+    ..
+}
+```
+
 `Moves` lists what the real service could do, as `refuse`, `lie`, `twist` and `repeat`. `spared` names
 errors left out of `refuse` this time, so that a `skip` naming one isn't called unknown. The number in
 `.Refuse { fault }`, `.Lie { fault }` or `.Twist { twist }` is a position in the matching list. List an
@@ -556,7 +580,8 @@ attacks one call at a time. You can put a rival over it.
 - Scenes must make the same calls every run: no threads, real clock or outside state.
 - There are no rivals for `Tasks`, `Gen`, extern services or the test and simulation controls. To attack
   code that calls C, put a plain service of your own in front of the extern one, with the errors it can
-  report, and derive `crip.Rival` on that.
+  report, and derive `crip.Rival` on that. If it answers with codes, write [its rival](#services-you-dont-own)
+  by hand.
 - Tests run on the native engine (the default), not `--engine vm`, so `--fuzz` doesn't work with it.
 - `repeat` skips operations with a `mut` parameter. `lie` and `repeat` skip ones that return a linear
   value, and `repeat` skips ones that take one.

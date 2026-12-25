@@ -269,6 +269,33 @@ test "a list can name what crip's own rivals do in other scenes, but not a typo"
     }
 }
 
+/// A service in front of C code, which answers -1 when it fails.
+priv shareable service Device { fn flush(fd: i32) -> i32 }
+priv layer Device.Fake: Device { fn flush(_fd: i32) -> i32 { 0 } }
+priv layer Device.Rival: Device needs { Device, Plot } {
+    fn flush(fd: i32) -> i32 {
+        if Plot.order("Device.flush", .{ refuse: ["EIO"] }) is .Refuse { .. } { -1 } else { Device.flush(fd) }
+    }
+    ..
+}
+
+test "a rival written by hand can answer with an error code" {
+    provide { Plot.Live } {
+        for careful in [true, false] {
+            let r = assault("flush", .{}) {
+                provide { Device.Fake, Device.Rival } {
+                    let code = Device.flush(3)
+                    let said_saved = !careful || code == 0
+                    Plot.restart()
+                    if said_saved && code != 0 && !Plot.crashed() { .Some("said saved, but the flush failed") } else { .None }
+                }
+            }
+            // Refused and crashed.
+            assert r.attacks == 2 && r.findings.len() == (if careful { 0 } else { 1 })
+        }
+    }
+}
+
 test "a target limits the attacks to matching calls, and must match something" {
     provide { Plot.Live } {
         let r = assault("aimed", .{ target: "load" }) { twice() }
