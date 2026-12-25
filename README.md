@@ -70,11 +70,18 @@ test "checkout never charges twice" {
 - Call `crip.Plot.truce()` before checking your rules, or the checks get attacked too.
 - Do the work on one thread. Calls from parallel tasks arrive in a different order each run, which is
   reported as `DRIFTED`. For code that starts tasks, provide `std.tasks.Tasks.Deterministic`.
+- Random names in a call's name drift too. Blood's own temporary files are shown without their numbers, as
+  `/etc/.app.blood-tmp-*`. For names your program makes up, see [below](#names-your-program-makes-up).
 - Check that the scene did its work. If the set-up fails quietly, nothing is saved, no rule breaks, and
   the test passes. A rule such as "the untouched run saved it", or a call count lower than you
   expected, shows it.
 - A rule that counts, such as "exactly 3 requests", breaks for correct code too: in an outage the
   later ones are never sent. Count at most, or only what was said to have worked.
+- Check both "it said saved, so it's there" and "it said it failed, so nothing changed". The second finds
+  work that fails after its change is made, as when clearing up goes wrong. After a `lie` no code can know
+  better, so give that rule a scene with `skip: ["lie"]`.
+- When you fix something, run the whole scene again, not only the replay. A first fix often misses a case
+  close to the one that was found.
 
 A scene can be a function, shared by several tests. It lists what it needs, and each test provides the
 fakes:
@@ -98,6 +105,17 @@ if (try save_settings("newer")) is .Err(_) { return .Some("can never save again"
 ```
 
 `examples/checkout` is the whole thing, with a buggy checkout and a fixed one.
+
+### Names your program makes up
+
+Get them from a service of your own. In the scene, answer with `crip.Plot.fresh()`: a number that is new
+each time, and the same in every run.
+
+```blood
+priv layer Names.Counted: Names needs { crip.Plot } {
+    fn next() -> str { "job-${crip.Plot.fresh()}" }
+}
+```
 
 ## The attacks
 
@@ -175,7 +193,7 @@ Writing a second file and renaming it over the first survives them all.
   before the truce if you want that attacked as well. A restart after the truce works too: the work is
   crashed, and nothing after it is attacked.
 - Your code sees a crash as an error from every call, and what it answers then means nothing. For a rule
-  like "it said saved, so it's there", check `!crip.Plot.crashed()` first.
+  like "it said saved, so it's there", or its opposite, check `!crip.Plot.crashed()` first.
 - Calls that can't fail but do answer something, such as `debit() -> u64`, still run after a crash, and so
   does closing. Nor is a crash ever placed at one, so work left half done just before it isn't found. If
   the real call can fail, declare its error.
@@ -247,6 +265,9 @@ then run it again.
 - `SimDisk` always keeps new folders, and either all or none of the changed names in one folder. It counts
   a sync with `.Ordered` as flushed. Leave its `ordered_volatile` fault off, or `power_cut` traps, and
   `subsector_tear` too, or cuts named `zero` do something else.
+- Files written by C code or by another program aren't on the simulated disk, so no cut reaches them. Try
+  those by hand: keep the files on a mounted disk image (`mount -o loop`), copy the image while it is still
+  mounted, then mount the copy and see what is there.
 - A folder removed or renamed without flushing the one around it can come back. crip looks for that only
   when it was done through a rival.
 - A cut counts as one attack towards `depth` only for what comes after it. With `depth: 2` and a second
@@ -311,6 +332,11 @@ crip: withdraw: 2 calls, 4 attacks, 1 broke it
 `skip` is for what can't happen at all. `honest` is for an error that can happen, but only when the call
 really didn't.
 
+Scenes can share one list. An entry that no call in a scene fits is fine if crip's own rivals use it:
+`"Fs.stat:NotFound"` or `"Fs:NotFound"` in any scene, and just `"NotFound"` in one that uses `Fs`. One
+that names a file, such as `"Fs.stat(/b):NotFound"`, needs that very call. For your own services crip can't
+tell an unused name from a typo, so that fails.
+
 Blood stops a test after 30 seconds, and then there is no report. `depth: 2` on a scene with many calls
 can take longer: give `blood test` a `--timeout`, pick calls with `target`, or lower `max_runs`.
 
@@ -335,7 +361,7 @@ the worst rule first, and run again.
 
 `assert_survived` also fails when nothing was attacked, whether because no call went through a rival or
 because `skip`, `target` and `depth` left nothing to try, when a rule was broken before any attack,
-when attacks were left untried, when `honest` or `skip` names something no call can report, when `only`
+when attacks were left untried, when `honest` or `skip` has a name that looks like a typo, when `only`
 names an attack the code no longer has a call for, and when a scene made different calls from one run to
 the next. To check that last one, it makes the untouched run a second time at the end.
 
@@ -388,7 +414,11 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 | `HostTelemetryRival` | The host reveals nothing (`no_signal`) or is throttling you (`throttled`). |
 | `LogRival` | Logging is on when it was off, or the reverse (`flipped`). A span isn't recorded (`none`). |
 
-- **Use fakes only.** A lie about a real delete really deletes.
+- **Use fakes.** A lie about a real delete really deletes. If the code needs real folders, because it runs
+  real programs, give each scene one of its own. Delete it and set it up again at the start of every run,
+  before you provide the rival.
+- A change that was made but reported failed (`lie` with `EIO`) is what a network disk does. On a local one
+  it hardly happens, least of all when making a folder: `honest: ["Fs.make_dir_all:EIO"]` leaves that out.
 - A bundle such as `std.sys.Host` can't share a `provide` with a layer that replaces part of it. Provide
   the bundle first, then the fakes and rivals in a second `provide` inside it.
 - `MemFs` and `Random.Fixed` repeat the same temporary names and bytes. Under `FsRival` and `RandomRival`
@@ -409,6 +439,9 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 - What can't be undone lasts: a reset connection stays dead until you close it, and lost time stays lost.
 - A failed write of a whole buffer (`Fs.write_all`, `Fs.write_at`, `Net.send`, `Stdio.write_out`) either
   wrote nothing (`refuse`) or left its first half behind (`lie`). A crash can do either too.
+- A crash can stop `Fs.remove_tree` partway. The folder itself goes last, so it is left with nothing in it
+  (`crash:left0`), or with one of the first eight things that were (`crash:left1` and on), files before
+  folders. Other leftovers aren't tried.
 - `repeat` is only for `Net.send_to`. Nothing else here happens twice by itself.
 - Short reads need a fake with `read_some_max` or `read_in_max`. `MemFs`, `SimFs` and `Stdio.Capture`
   have them.
@@ -515,15 +548,28 @@ priv layer Mail.Rival: post.Mail needs { post.Mail, crip.Plot } {
 }
 ```
 
+The same goes for a service of your own that answers with an error code and declares no errors, as one in
+front of C code often does. The derive can't know which answer means failure, so say it:
+
+```blood
+priv layer Device.Rival: Device needs { Device, crip.Plot } {
+    fn flush(fd: i32) -> i32 {
+        if crip.Plot.order("Device.flush", .{ refuse: ["EIO"] }) is .Refuse { .. } { -1 } else { Device.flush(fd) }
+    }
+    ..
+}
+```
+
 `Moves` lists what the real service could do, as `refuse`, `lie`, `twist` and `repeat`. `spared` names
 errors left out of `refuse` this time, so that a `skip` naming one isn't called unknown. The number in
 `.Refuse { fault }`, `.Lie { fault }` or `.Twist { twist }` is a position in the matching list. List an
 error under `lie` only if the call can have happened anyway: a program that ran can't then be `NotFound`.
 When an answer can't change during a run, ask with `crip.Plot.order_once`.
 
-A crash or an outage arrives as `.Refuse`, so a rival needs nothing more for them. Two more moves make
-crashes truer: `half` names the lie that leaves the call half done, and `drop: true` lets a call with no
-answer and no errors be left out, which arrives as `.Drop`.
+A crash or an outage arrives as `.Refuse`, so a rival needs nothing more for them. Three more moves make
+crashes truer. `half` names the lie that leaves the call half done. `left: 3` offers three ways to leave it
+partly done, which arrive as `.Lie`, numbered on from those in `lie`. `drop: true` lets a call with no answer
+and no errors be left out, which arrives as `.Drop`.
 
 For slow networks and partitions, use Blood's own `SimNet`. It simulates the whole network, where crip
 attacks one call at a time. You can put a rival over it.
@@ -535,7 +581,8 @@ attacks one call at a time. You can put a rival over it.
 - Scenes must make the same calls every run: no threads, real clock or outside state.
 - There are no rivals for `Tasks`, `Gen`, extern services or the test and simulation controls. To attack
   code that calls C, put a plain service of your own in front of the extern one, with the errors it can
-  report, and derive `crip.Rival` on that.
+  report, and derive `crip.Rival` on that. If it answers with codes, write [its rival](#services-you-dont-own)
+  by hand.
 - Tests run on the native engine (the default), not `--engine vm`, so `--fuzz` doesn't work with it.
 - `repeat` skips operations with a `mut` parameter. `lie` and `repeat` skip ones that return a linear
   value, and `repeat` skips ones that take one.
