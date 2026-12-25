@@ -71,6 +71,10 @@ pub struct Moves {
     /// The folder that has to be off limits before this call can report `Denied`, or `""`. Everything else
     /// in it is then off limits too, so `Denied` is only tried as an outage of the whole folder.
     pub shut: str = "",
+    /// Whether `shut` can't be reached itself either, and not only what is in it.
+    pub shut_itself: bool = false,
+    /// A file the call needs that isn't in its name, such as the one a copy is made of.
+    pub from: str = "",
 }
 
 /// One call a rival saw: the operation, how it could be attacked, and the attack that hit it.
@@ -104,6 +108,7 @@ priv struct Down {
     priv fault: str,
     /// The folder it is about, as in [[Moves]] `shut`.
     priv shut: str,
+    priv shut_itself: bool,
     /// Calls it may still fail before it ends by itself, so that code which retries until it works
     /// isn't stuck forever.
     priv left: u64,
@@ -328,7 +333,7 @@ priv fn next_order(mut s: PlotState, op: str, moves: Moves) -> Order {
     }
     if hit is .Some(p) {
         if p.attack is .Crash { s.dead = true; s.dead_calls = 0 }
-        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), shut: shut_by(p, moves), left: if p.calls > 0 { p.calls - 1 } else { OUTAGE_CALLS }, until: s.live_calls + (s.max_calls - s.live_calls) / 2 }) }
+        if p.attack is .Outage { s.outages.push(Down { op: op.clone(), fault: p.fault.clone(), shut: shut_by(p, moves), shut_itself: moves.shut_itself, left: if p.calls > 0 { p.calls - 1 } else { OUTAGE_CALLS }, until: s.live_calls + (s.max_calls - s.live_calls) / 2 }) }
     }
     s.calls.push(Call { op: op.clone(), moves: moves.clone(), hit, down })
     order
@@ -360,7 +365,7 @@ priv fn outage_of(s: PlotState, op: str, moves: Moves) -> Option<u64> {
     for i in 0..s.outages.len() {
         let down = s.outages[i]
         if down.left == 0 || s.live_calls > down.until { continue }
-        let stops = if down.shut.is_empty() { lasts_until(down.op, down.fault, op, moves) } else { shuts(down.shut, op, moves) }
+        let stops = if down.shut.is_empty() { lasts_until(down.op, down.fault, op, moves) } else { shuts(down, op, moves) }
         if stops { return .Some(i) }
     }
     .None
@@ -377,14 +382,17 @@ priv fn shut_by(p: Strike, moves: Moves) -> str {
     if p.attack is .Outage && p.fault == "Denied" { moves.shut.clone() } else { "" }
 }
 
-/// Whether a call to `op` finds `folder` off limits: it is about something in it, or needs to list it.
-priv fn shuts(folder: str, op: str, moves: Moves) -> bool {
-    moves.refuse.contains("Denied") && service_of(op) == "Fs"
-        && paths_in(op).any({ p => is_inside(folder, p) || ((op.starts_with("Fs.list") || op.starts_with("Fs.remove_tree")) && std.path.normalize(p) == folder) })
+/// Whether a call to `op` finds the folder of `down` off limits: it is the same call again, is about something
+/// in the folder, or needs to list it.
+priv fn shuts(down: Down, op: str, moves: Moves) -> bool {
+    if !moves.refuse.contains("Denied") || service_of(op) != "Fs" { return false }
+    let whole = down.shut_itself || op.starts_with("Fs.list") || op.starts_with("Fs.remove_tree")
+    let paths = paths_in(op)
+    if !moves.from.is_empty() { paths.push(moves.from.clone()) }
+    op == down.op || paths.any({ p => is_inside(down.shut, p) || (whole && std.path.normalize(p) == down.shut) })
 }
 priv fn is_inside(folder: str, path: str) -> bool {
-    let p = std.path.normalize(path)
-    if folder == "." { !p.starts_with("/") && p != "." } else if folder == "/" { p.starts_with("/") && p != "/" } else { p.starts_with("$folder/") }
+    std.path.normalize(path).starts_with("$folder/")
 }
 
 /// `Fs` for `Fs.write(/a.txt)`.

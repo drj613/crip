@@ -122,6 +122,7 @@ priv fn process_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     crip.internal.text_order, crip.internal.text_garbled, crip.internal.malformed, crip.internal.new_seed,
     crip.internal.len, crip.internal.resolve_refusals, crip.internal.path_order, crip.internal.both,
     crip.internal.tree_order, crip.internal.leave_tree, crip.internal.look_order, crip.internal.open_order,
+    crip.internal.follow_order, crip.internal.from_order, crip.internal.truncated,
     crip.internal.fd_order, crip.internal.close_order,
     crip.internal.opened, crip.internal.wrote, crip.internal.wrote_file, crip.internal.took_name,
 ])
@@ -798,6 +799,11 @@ priv fn guard_on(mut b: std.meta.Builder, svc: std.meta.Def, service: str, op: s
         quote { crip.internal.fd_order($label, $fd, $refuse, $lies) }
     } else if ["exists", "exists_os", "stat", "stat_os", "read_link"].any({ o => o == op }) {
         quote { crip.internal.look_order($label, $shown, $refuse, $found) }
+    } else if op == "stat_follow_os" || op == "resolve" {
+        quote { crip.internal.follow_order($label, $shown, $refuse, $found) }
+    } else if op == "copy_file_with" || op == "link_os" {
+        let from = blamed(mut b, if op == "link_os" { "from:os" } else { "from" })
+        quote { crip.internal.from_order($label, $shown, $from, $refuse, $lies, $found) }
     } else if op == "open" || op == "open_mode_os" {
         let how = std.meta.local(mut b, "how")
         quote { crip.internal.open_order($label, $shown, $how, $found) }
@@ -825,6 +831,10 @@ priv fn noted(mut b: std.meta.Builder, svc: std.meta.Def, op: str, done: std.met
         "rename" | "rename_os" | "link_os" | "copy_file_with" => {
             let (a, z) = (blamed(mut b, "from$os"), blamed(mut b, "to$os"))
             quote { crip.internal.took_name($a, $z, $yes, $done) }
+        },
+        "truncate" => {
+            let (fd, len) = (std.meta.local(mut b, "fd"), std.meta.local(mut b, "len"))
+            quote { crip.internal.truncated($fd, $len, $done) }
         },
         "exchange" => {
             let (a, z) = (blamed(mut b, "_from"), blamed(mut b, "_to"))
