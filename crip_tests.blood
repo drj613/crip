@@ -237,6 +237,38 @@ test "a name no call can report is pointed out" {
     }
 }
 
+/// The entry that a scene with one `Fs.write` and one call to a service of its own calls unknown, if it does.
+priv fn unknown(options: Options) -> Option<str> needs { Plot } {
+    let r = assault("shared list", options) {
+        let _ = Plot.order("Fs.write(/a)", .{ refuse: ["ENOSPC"] })
+        let _ = Plot.order("Shop.pay", .{ refuse: ["TimeOut"], repeat: true })
+        .None
+    }
+    if r.problem is .Some(.NoSuchFault { name }) { .Some(name.clone()) } else if r.survived() { .None } else { .Some(r.render()) }
+}
+
+test "a list can name what crip's own rivals do in other scenes, but not a typo" {
+    provide { Plot.Live } {
+        // `NotFound` alone will do, as the scene uses `Fs`. Of a service it doesn't use, the entry says which.
+        for name in ["NotFound", "Fs.stat:NotFound", "Fs:EXDEV", "Process:EMFILE", "Db.commit:Timeout", "TimeOut"] {
+            assert unknown(.{ honest: [name.clone()] }) is .None
+            assert unknown(.{ skip: [name.clone()] }) is .None
+        }
+        for name in ["short", "Env.var:unset", "Fs.list:crash", "Net:outage", "half", "left0", "Fs.remove_tree:left2", "Shop.pay:repeat"] {
+            assert unknown(.{ skip: [name.clone()] }) is .None
+        }
+        for typo in [
+            "NotFuond", "Fs.stta:NotFound", "Fs.stat:NotFuond", "F:NotFound", "Fs.stat.x:NotFound", "fs.stat:NotFound",
+            "Fs.stta:crash", "TimedOut", "Timeout", "unset", "Shop.pay:NotFound", "Shop.pya:TimeOut", "Shop.pya:repeat", "Fs.stat(/b):NotFound", "leftover",
+        ] {
+            assert unknown(.{ skip: [typo.clone()] }) == .Some(typo.clone())
+            assert unknown(.{ honest: [typo.clone()] }) == .Some(typo.clone())
+        }
+        // Nothing but an error can lie, so nothing else can be honest.
+        for name in ["short", "Env.var:unset", "Fs.list:crash", "half"] { assert unknown(.{ honest: [name.clone()] }) == .Some(name.clone()) }
+    }
+}
+
 test "a target limits the attacks to matching calls, and must match something" {
     provide { Plot.Live } {
         let r = assault("aimed", .{ target: "load" }) { twice() }

@@ -313,6 +313,15 @@ test "every attack on every file call can be carried out" {
         r.assert_survived()
         // 21 of the calls could be told their file is missing, were it not there.
         assert (r.calls, r.attacks) == (48, 150)
+        // Each could also be named in the list of a scene that makes no such call.
+        provide { std.sys.MemFs, Foe.Fs } { Plot.begin([], 100); every_fs_call() }
+        for c in Plot.calls() {
+            let call: str = c.op.split("(")[0].clone()
+            for name in c.moves.refuse { assert is_known(call, name, false, false, []) }
+            for name in c.moves.lie { assert is_known(call, name, false, false, []) }
+            for name in c.moves.spared { assert is_known(call, name, false, false, []) }
+            for name in c.moves.twist { assert is_known(call, name, false, true, []) }
+        }
     }
 }
 
