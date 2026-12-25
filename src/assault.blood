@@ -245,6 +245,8 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
     if !deeper { return }
     let from = if plan.is_empty() { 0 } else { plan[plan.len() - 1].at }
     let dead = false
+    // Being off limits stops much of the run, so it comes after what stops one call.
+    let last: Vec<Vec<Strike>> = []
     for i in 0..calls.len() {
         if calls[i].hit is .Some(p) && p.attack is .Crash { dead = true }
         if restarts(calls[i]) { dead = false }
@@ -252,9 +254,10 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
         for next in attacks_on(calls[i], i + 1, restarts_after(calls, i), options) {
             let longer = plan.clone()
             longer.push(next.clone())
-            s.add(longer, ran)
+            if shut_by(next, calls[i].moves).is_empty() { s.add(longer, ran) } else { last.push(longer) }
         }
     }
+    for longer in last { s.add(longer, ran) }
 }
 
 /// How `calls` differ from the names in `was`, looking no further than call number `until`.
@@ -312,7 +315,8 @@ priv fn variants(plan: Vec<Strike>, calls: Vec<Call>, options: Options) -> Vec<V
     let before: Vec<Strike> = plan[0..plan.len() - 1].to_vec()
     let instead: Vec<Strike> = match last.attack {
         .Refuse => if outlasts(last, calls) { [Strike { at: last.at, attack: .Outage, fault: last.fault.clone() }] } else { [] },
-        .Outage => [Strike { calls: n, ..last.clone() } for n in shorter(last, calls)],
+        // A folder that is off limits stays so.
+        .Outage => if shut_by(last, calls[last.at - 1].moves).is_empty() { [Strike { calls: n, ..last.clone() } for n in shorter(last, calls)] } else { [] },
         .Cut => if thorough(before) { [Strike { fault: f.clone(), ..last.clone() } for f in calls[last.at - 1].moves.cuts] } else { [] },
         _ => [],
     }
@@ -370,11 +374,16 @@ priv fn thorough(plan: Vec<Strike>) -> bool { plan.is_empty() || plan[plan.len()
 /// Every way to attack `c`, the call numbered `at`, but for the ones `options` rules out.
 priv fn attacks_on(c: Call, at: u64, can_crash: bool, options: Options) -> Vec<Strike> {
     [a.clone() for a in all_attacks(c, at, can_crash)
-        if !skipped(options, c.op, a) && !(a.attack is .Lie && lists(options.honest, c.op, a.fault))]
+        if !skipped(options, c.op, a) && !(a.attack is .Lie && lists(options.honest, c.op, a.fault))
+            // It stands in for the refusal, so whoever skips those doesn't want it either.
+            && !(!shut_by(a, c.moves).is_empty() && lists(options.skip, c.op, "refuse"))]
 }
 
 priv fn all_attacks(c: Call, at: u64, can_crash: bool) -> Vec<Strike> {
-    let out: Vec<Strike> = [Strike { at, attack: .Refuse, fault: f.clone() } for f in c.moves.refuse]
+    let out: Vec<Strike> = [
+        Strike { at, attack: if f == "Denied" && !c.moves.shut.is_empty() { .Outage } else { .Refuse }, fault: f.clone() }
+        for f in c.moves.refuse
+    ]
     for f in c.moves.lie { out.push(Strike { at, attack: .Lie, fault: f.clone() }) }
     for t in c.moves.twist { out.push(Strike { at, attack: .Twist, fault: t.clone() }) }
     if c.moves.repeat { out.push(Strike { at, attack: .Repeat }) }
