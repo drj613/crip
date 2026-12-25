@@ -57,7 +57,7 @@ pub enum Problem {
     /// `Options.only` names an attack this scene has no such call for, or a power cut with nothing left to
     /// lose, most likely because the code has changed since.
     StaleReplay { plan: Vec<Strike>, why: str },
-    /// `Options.max_runs` was reached with at least this many attacks still to try.
+    /// `Options.max_runs` was reached with this many attacks waiting. Trying them can add more.
     OutOfRuns { left: u64 },
 }
 
@@ -72,6 +72,9 @@ pub struct Report {
     /// How many of the findings would have been made longer, with a second attack or a power cut, had
     /// they broken nothing. What only breaks after one of them wasn't tried.
     pub unextended: u64 = 0,
+    /// With [[Problem]] `NoSuchFault`, each operation the untouched run called and the names it can report, as in
+    /// `Fs.rename (Denied EIO)`.
+    pub offered: Vec<str> = [],
 }
 
 /// Attacks every call `scene` makes, one run at a time. The scene sets up a fresh world, does the
@@ -217,6 +220,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
         }
         if !s.replaying && unknown_name(options, calls) is .Some(name) {
             s.report.problem = .Some(.NoSuchFault { name: name.clone() })
+            s.report.offered = offered_by(calls)
             return
         }
     } else {
@@ -399,6 +403,21 @@ priv fn skip_parts(entry: str) -> (str, str) {
     let parts = entry.split(":")
     let name = parts[parts.len() - 1].clone()
     (std.text.join(parts[0..parts.len() - 1].to_vec(), ":"), name)
+}
+
+/// Each operation among `calls` with the names it can report: `Fs.rename (Denied EIO)`.
+priv fn offered_by(calls: Vec<Call>) -> Vec<str> {
+    let ops: Vec<str> = []
+    let offers: Vec<Vec<str>> = []
+    for c in calls {
+        let op: str = c.op.split("(")[0].clone()
+        let i = ops.index_of(op) ?? ops.len()
+        if i == ops.len() { ops.push(op); offers.push([]) }
+        for list in [c.moves.refuse.clone(), c.moves.lie.clone(), c.moves.twist.clone()] {
+            for name in list { if !offers[i].contains(name) { offers[i].push(name.clone()) } }
+        }
+    }
+    ["${ops[i]} (${std.text.join(offers[i], " ")})" for i in 0..ops.len() if !offers[i].is_empty()]
 }
 
 /// The first name in `honest` or `skip` that none of `calls` offers and crip doesn't know, most likely a typo.

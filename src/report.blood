@@ -9,21 +9,33 @@ pub fn Report.assert_survived(r: Report) needs { std.test.Asserts } {
     if r.survived() { assert true } else { std.test.fail_msg(r.render()) }
 }
 
-/// So that `dbg(crip.assault(...) { ... }).assert_survived()` prints the report, pass or fail.
+/// The whole report. A failing `assert_survived` prints it already, so `dbg` its `headline` when that is enough.
 impl std.Show for Report {
     fn show(r: Report, mut out: str) { out.push(r.render()) }
 }
 
+/// The report's first line: how many calls and attacks there were, how many broke a rule, and why the report
+/// can't be trusted, if it can't.
+pub fn Report.headline(r: Report) -> str {
+    let out = "crip: ${r.name}: ${count(r.calls, "call")}, ${count(r.attacks, "attack")}, ${r.findings.len()} broke it"
+    if r.problem is .Some(p) { out.push(", ${problem_text(r, p).split(":")[0]}") }
+    out
+}
+
 /// The report as text: what broke, which attack did it, the calls around it, and how to replay it.
-/// Attacks that broke the same rule are listed together, with the calls of the first. A longer attack
-/// that includes a shorter one listed for the same rule is only counted, and so are those after the
-/// first few. `findings` has them all.
+/// Attacks that broke the same rule are listed together, with the calls of the first. When there are many,
+/// those on neighbouring calls share a line. A longer attack that includes a shorter one listed for the same
+/// rule is only counted, and so are those after the first few. Power cuts come last, as one missing flush can
+/// break every rule. `findings` has them all, in the order they were tried.
 pub fn Report.render(r: Report) -> str {
-    let out = "crip: ${r.name}: ${count(r.calls, "call")}, ${count(r.attacks, "attack")}, ${r.findings.len()} broke it\n"
-    if r.problem is .Some(p) { out.push("  ${problem_text(p)}\n") }
+    let out = "${r.headline()}\n"
+    if r.problem is .Some(p) { out.push("  ${problem_text(r, p)}\n") }
     let marks: Vec<Vec<str>> = [marks_of(f) for f in r.findings]
+    let order = [i for i in 0..r.findings.len() if !has_cut(r.findings[i])]
+    for i in 0..r.findings.len() { if has_cut(r.findings[i]) { order.push(i) } }
     let seen: Vec<str> = []
-    for i in 0..r.findings.len() {
+    for n in 0..order.len() {
+        let i = order[n]
         let f = r.findings[i]
         if seen.contains(f.rule) { continue }
         seen.push(f.rule.clone())
@@ -33,7 +45,8 @@ pub fn Report.render(r: Report) -> str {
         // The attacks that broke this rule and include no shorter one that did.
         let own: Vec<u64> = [i]
         let longer: u64 = 0
-        for j in i + 1..r.findings.len() {
+        for m in n + 1..order.len() {
+            let j = order[m]
             let same = r.findings[j]
             if same.rule != f.rule { continue }
             if own.any({ k => marks[k].len() < marks[j].len() && marks[k].all({ m => marks[j].contains(m) }) }) {
@@ -41,11 +54,8 @@ pub fn Report.render(r: Report) -> str {
                 continue
             }
             own.push(j)
-            if own.len() > ALSO_SHOWN + 1 { continue }
-            let hits = std.text.join([c.op.clone() for c in same.calls if c.hit.is_some()], ", ")
-            out.push("    also broken by: \"${plan_text(same.plan)}\"  $hits\n")
         }
-        if own.len() > ALSO_SHOWN + 1 { out.push("    and ${own.len() - ALSO_SHOWN - 1} more, all in the report's `findings`\n") }
+        push_others(mut out, r.findings, own[1..].to_vec())
         if longer > 0 { out.push("    and ${count(longer, "longer attack")} that include${if longer == 1 { "s" } else { "" }} one of these\n") }
     }
     if r.unextended > 0 {
@@ -54,8 +64,55 @@ pub fn Report.render(r: Report) -> str {
     out
 }
 
-/// A rule's attacks listed after the first.
+/// The lines for a rule's attacks after the first.
 priv const ALSO_SHOWN: u64 = 8
+
+priv fn has_cut(f: Finding) -> bool { f.plan.any({ s => s.attack is .Cut }) }
+
+/// Lists `own`, the positions in `all` of the attacks that broke a rule after the first one that did.
+priv fn push_others(mut out: str, all: Vec<Finding>, own: Vec<u64>) {
+    let shown: u64 = 0
+    let lines: u64 = 0
+    let done: Vec<u64> = []
+    for i in own {
+        if done.contains(i) { continue }
+        if lines == ALSO_SHOWN { break }
+        lines += 1
+        let f = all[i]
+        let hits = std.text.join([c.op.clone() for c in f.calls if c.hit.is_some()], ", ")
+        let example = "\"${plan_text(f.plan)}\"  $hits"
+        let near: Vec<u64> = if own.len() > ALSO_SHOWN { neighbours(all, own, i) } else { [] }
+        if near.len() < 3 { near = [i] }
+        shown += near.len()
+        for j in near { done.push(j) }
+        if near.len() == 1 { out.push("    also broken by: $example\n"); continue }
+        let first = f.plan[0].at
+        let last = first
+        for j in near { first = std.num.min(first, all[j].plan[0].at); last = std.num.max(last, all[j].plan[0].at) }
+        let calls = if first == last { "call $first" } else { "calls $first to $last" }
+        out.push("    also broken by: $calls in ${near.len()} ways, such as $example\n")
+    }
+    if shown < own.len() { out.push("    and ${own.len() - shown} more, all in the report's `findings`\n") }
+}
+
+/// The single attacks in `own` on the same call as attack `i`, or on a call in one row with it. A power cut
+/// isn't in a row with anything.
+priv fn neighbours(all: Vec<Finding>, own: Vec<u64>, i: u64) -> Vec<u64> {
+    if all[i].plan.len() != 1 { return [i] }
+    let cut = has_cut(all[i])
+    let alike = [j for j in own if all[j].plan.len() == 1 && has_cut(all[j]) == cut]
+    let (first, last) = (all[i].plan[0].at, all[i].plan[0].at)
+    let grew = !cut
+    while grew {
+        grew = false
+        for j in alike {
+            let at = all[j].plan[0].at
+            if at + 1 == first { first = at; grew = true }
+            if at == last + 1 { last = at; grew = true }
+        }
+    }
+    [j for j in alike if all[j].plan[0].at >= first && all[j].plan[0].at <= last]
+}
 
 /// Each attack of `f` by the call it hit and not that call's number, which an earlier attack can change:
 /// the second `Fs.read(/a)` refused with `EIO`.
@@ -144,22 +201,29 @@ priv fn strike_text(s: Strike, op: str, moves: Moves) -> str {
     }
 }
 
-priv fn problem_text(p: Problem) -> str {
+priv fn problem_text(r: Report, p: Problem) -> str {
     match p {
         .BrokenAlready { rule } => "BROKEN WITHOUT ANY ATTACK: $rule",
         .NoCalls => "NOTHING ATTACKED: no call went through a rival. Is `YourService.Rival` in the scene's `provide`?",
         .NothingToAttack { calls } => "NOTHING ATTACKED: the run made ${count(calls, "call")}, but none of them can be attacked with these options. Check `skip`, `target` and `depth`",
         .NoTarget { text } => "NOTHING ATTACKED: no call's name contains `target`, \"$text\"",
-        .NoSuchFault { name } => "UNKNOWN NAME: no call in the untouched run can report \"$name\", which `honest` or `skip` lists. Copy names from a report, such as \"Trouble.Busy\"",
+        .NoSuchFault { name } => "UNKNOWN NAME: no call in the untouched run can report \"$name\", which `honest` or `skip` lists. ${offered_text(r.offered)}",
         .BadReplay { text } => "BAD REPLAY: \"$text\" isn't an attack like \"1:lie:Timeout\"",
         .Drifted { plan, why } => {
             let run = if plan.is_empty() { "a second run with no attack" } else { "\"${plan_text(plan)}\"" }
-            "DRIFTED: $run went differently: $why. A scene must make the same calls every run, so give it fresh state and no threads, real clock or random names"
+            "DRIFTED: $run went differently: $why. A scene must make the same calls every run, so give it fresh state and no threads, real clock or random names. For random bytes, `@derive(crip.RandomRival)` over `std.sys.Random.Fixed` gives the same ones every run"
         },
         .StaleReplay { plan, why } => "NOT REPLAYED: \"${plan_text(plan)}\" didn't happen: $why. If the code has changed since the report, run all the attacks again",
-        .OutOfRuns { left } => "STOPPED EARLY: at least ${count(left, "attack")} left to try. Raise `max_runs` or lower `depth`",
+        .OutOfRuns { left } => "STOPPED EARLY: `max_runs` was reached with ${count(left, "attack")} waiting, and trying ${if left == 1 { "it" } else { "them" }} can add more. Raise `max_runs`, choose a narrower `target` or lower `depth`",
     }
 }
+
+priv fn offered_text(offered: Vec<str>) -> str {
+    if offered.is_empty() { return "None of its calls can report anything" }
+    let more = if offered.len() > OFFERS_SHOWN { ", and ${count(offered.len() - OFFERS_SHOWN, "more operation")}" } else { "" }
+    "Its calls can report: ${std.text.join(offered[0..std.num.min(offered.len(), OFFERS_SHOWN)].to_vec(), ", ")}$more"
+}
+priv const OFFERS_SHOWN: u64 = 20
 
 /// The short form of `plan`, such as `1:lie:Timeout+2:repeat`.
 pub fn plan_text(plan: Vec<Strike>) -> str {

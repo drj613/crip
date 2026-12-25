@@ -232,8 +232,16 @@ test "a name no call can report is pointed out" {
     provide { Plot.Live } {
         for r in [assault("a", .{ honest: ["Mising"] }) { twice() }, assault("b", .{ skip: ["Mising"] }) { twice() }] {
             assert !r.survived() && r.attacks == 0
-            assert r.render().contains("no call in the untouched run can report \"Mising\"")
+            assert r.render().contains("no call in the untouched run can report \"Mising\", which `honest` or `skip` lists. Its calls can report: Store.load (Missing Trouble.Busy Trouble.Denied Trouble.Odd Trouble.Many)\n")
+            assert r.offered.len() == 1
         }
+        let quiet = assault("quiet", .{ skip: ["Mising"] }) { let _ = Plot.order("A.a", Moves { repeat: true }); .None }
+        assert quiet.render().contains("None of its calls can report anything")
+        let wide = assault("wide", .{ skip: ["Mising"] }) {
+            for i in 0..22u64 { let _ = Plot.order("A.$i(/x)", Moves { refuse: ["Busy"], lie: ["Busy", "Lost"], twist: ["odd"] }) }
+            .None
+        }
+        assert wide.render().contains("A.18 (Busy Lost odd), A.19 (Busy Lost odd), and 2 more operations\n")
     }
 }
 
@@ -361,16 +369,60 @@ test "a longer attack that includes a shorter one for the same rule is counted, 
     }
 }
 
+/// Makes calls `A.1` to `A.24`, each open to `n` twists when `open` says so. Any twist breaks the rule.
+priv fn many(n: u64, open: (u64) -> bool) -> str needs { Plot } {
+    let r = assault("many", .{}) {
+        let broke = false
+        for i in 1..25u64 {
+            let twists = ["t$k" for k in 0..(if open(i) { n } else { 0 })]
+            if Plot.order("A.$i", Moves { twist: twists }) is .Twist { .. } { broke = true }
+        }
+        if broke { .Some("twisted") } else { .None }
+    }
+    r.render()
+}
+
 test "a rule broken by many attacks lists the first few and counts the rest" {
     provide { Plot.Live } {
-        let r = assault("many", .{}) {
-            let twists = ["t$i" for i in 0..12u64]
-            if Plot.order("A.a", Moves { twist: twists }) is .Twist { .. } { .Some("twisted") } else { .None }
-        }
-        let text = r.render()
-        assert r.findings.len() == 12 && text.count("also broken by") == 8
-        assert text.contains("    also broken by: \"1:twist:t8\"  A.a\n    and 3 more, all in the report's `findings`\n")
+        let text = many(1, { i => i % 2 == 0 })
+        assert text.contains("many: 24 calls, 12 attacks, 12 broke it\n") && text.count("also broken by") == 8
+        assert text.contains("    also broken by: \"18:twist:t0\"  A.18\n    and 3 more, all in the report's `findings`\n")
         assert !text.contains("longer") && !text.contains("NOT TRIED")
+    }
+}
+
+test "many attacks on neighbouring calls share a line" {
+    provide { Plot.Live } {
+        let text = many(3, { i => i == 1 || (i >= 5 && i <= 8) || i == 20 })
+        assert text.contains("replay with only: \"1:twist:t0\"
+    also broken by: \"1:twist:t1\"  A.1
+    also broken by: \"1:twist:t2\"  A.1
+    also broken by: calls 5 to 8 in 12 ways, such as \"5:twist:t0\"  A.5
+    also broken by: call 20 in 3 ways, such as \"20:twist:t0\"  A.20
+")
+        assert !text.contains("more, all in")
+        // Few enough are listed one by one.
+        let few = many(1, { i => i <= 9 })
+        assert few.count("also broken by") == 8 && !few.contains("ways")
+    }
+}
+
+test "power cuts are listed after the attacks that broke the same rule, or another one" {
+    provide { Plot.Live } {
+        let r = assault("cut", .{}) {
+            let (first, _, lose) = work_and_cut()
+            if !lose.is_empty() { .Some("lost") } else if first { .Some("twisted") } else { .None }
+        }
+        assert r.findings[0].plan[0].attack is .Cut
+        let text = r.render()
+        assert text.split("BROKEN: twisted")[1].contains("BROKEN: lost")
+        let same = assault("cut", .{}) {
+            let (first, _, lose) = work_and_cut()
+            if !lose.is_empty() || first { .Some("lost") } else { .None }
+        }
+        assert same.findings[0].plan[0].attack is .Cut
+        let replay = same.render().split("replay with only: ")[1].clone()
+        assert !replay.split("\n")[0].contains("cut") && replay.contains("also broken by: \"") && replay.contains(":cut:")
     }
 }
 
@@ -463,6 +515,13 @@ test "showing a report prints its counts, broken or not" {
     provide { Plot.Live } {
         let r = assault("twice", .{}) { twice() }
         assert r.survived() && "$r" == "crip: twice: 2 calls, 12 attacks, 0 broke it\n"
+        assert r.headline() == "crip: twice: 2 calls, 12 attacks, 0 broke it"
+        // A problem fails the test, so it is on the first line too.
+        let early = assault("twice", .{ max_runs: 3 }) { twice() }
+        assert early.headline() == "crip: twice: 2 calls, 2 attacks, 0 broke it, STOPPED EARLY"
+        assert "$early".starts_with("${early.headline()}\n  STOPPED EARLY: `max_runs` was reached with 10 attacks waiting, and trying them can add more.")
+        assert assault("none", .{}) { .None }.headline() == "crip: none: 0 calls, 0 attacks, 0 broke it, NOTHING ATTACKED"
+        assert assault("broken", .{}) { let _ = twice(); .Some("a: b") }.headline() == "crip: broken: 2 calls, 0 attacks, 0 broke it, BROKEN WITHOUT ANY ATTACK"
     }
 }
 
@@ -869,6 +928,7 @@ priv fn shifting(ops: Vec<Vec<str>>) -> str needs { Plot } {
 
 test "different calls are noticed even when the attack still happens" {
     provide { Plot.Live } {
+        assert shifting([["A.a"], ["A.b"]]).contains("`@derive(crip.RandomRival)` over `std.sys.Random.Fixed`")
         assert shifting([["A.a"], ["A.b"]]).contains("DRIFTED: \"1:twist:x\" went differently: call 1 was A.a, and this time it was A.b.")
         assert shifting([["A.a", "A.b"], ["A.a"], ["A.c", "A.b"]]).contains("\"2:twist:x\" went differently: call 1 was A.a, and this time it was A.c.")
         // What comes after an attack may be its doing, so only a second untouched run can tell.
