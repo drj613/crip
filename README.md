@@ -70,6 +70,8 @@ test "checkout never charges twice" {
 - Call `crip.Plot.truce()` before checking your rules, or the checks get attacked too.
 - Do the work on one thread. Calls from parallel tasks arrive in a different order each run, which is
   reported as `DRIFTED`. For code that starts tasks, provide `std.tasks.Tasks.Deterministic`.
+- Random names in a call's name drift too. Blood's own temporary files are shown without their numbers, as
+  `/etc/.app.blood-tmp-*`. For names your program makes up, see [below](#names-your-program-makes-up).
 - Check that the scene did its work. If the set-up fails quietly, nothing is saved, no rule breaks, and
   the test passes. A rule such as "the untouched run saved it", or a call count lower than you
   expected, shows it.
@@ -98,6 +100,17 @@ if (try save_settings("newer")) is .Err(_) { return .Some("can never save again"
 ```
 
 `examples/checkout` is the whole thing, with a buggy checkout and a fixed one.
+
+### Names your program makes up
+
+Get them from a service of your own. In the scene, answer with `crip.Plot.fresh()`: a number that is new
+each time, and the same in every run.
+
+```blood
+priv layer Names.Counted: Names needs { crip.Plot } {
+    fn next() -> str { "job-${crip.Plot.fresh()}" }
+}
+```
 
 ## The attacks
 

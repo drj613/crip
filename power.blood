@@ -231,9 +231,9 @@ priv fn lost_text(was: Tree, flushed: Map<str, Vec<u8>>, now: Tree) -> str {
     let lost = differing(was.files, now.files)
     let back = came_back(was, now)
     if lost.is_empty() && back.is_empty() { return NOTHING_LOST.clone() }
-    let shown = [fate(p, was.files.get_cloned(p), flushed.get_cloned(p), now.files.get_cloned(p)) for p in lost[0..std.num.min(lost.len(), LOST_SHOWN)]]
+    let shown = [fate(steady(p), was.files.get_cloned(p), flushed.get_cloned(p), now.files.get_cloned(p)) for p in lost[0..std.num.min(lost.len(), LOST_SHOWN)]]
     if lost.len() > LOST_SHOWN { shown.push("and ${count(lost.len() - LOST_SHOWN, "more file")}") }
-    for d in back[0..std.num.min(back.len(), LOST_SHOWN)] { shown.push("$d is back") }
+    for d in back[0..std.num.min(back.len(), LOST_SHOWN)] { shown.push("${steady(d)} is back") }
     if back.len() > LOST_SHOWN { shown.push("and ${count(back.len() - LOST_SHOWN, "more folder")}") }
     std.text.join(shown, ", ")
 }

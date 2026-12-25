@@ -981,6 +981,64 @@ test "each temporary file gets a new name, even over a fake" {
     }
 }
 
+/// Counts up for as long as a test runs, as the numbers a real disk puts in temporary names do.
+priv shareable service Ticks { fn next() -> u64 }
+priv layer Ticks.Live: Ticks {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    fn next() -> u64 { n.with_mutex { v => { v += 1; v } } }
+}
+priv layer RealNames: std.sys.Fs needs { std.sys.Fs, Ticks } {
+    fn temp_seed(_leaf: str) -> (i32, u64) { (4711, Ticks.next() * 1000) }
+    ..
+}
+
+test "temporary names that differ from run to run are no reason for a run to have drifted" {
+    provide { Plot.Live, Ticks.Live } {
+        let r = crip.assault("atomic", .{ depth: 2 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                std.sys.Fs.write("/d/a", raw("old!")) ?? ()
+                provide { RealNames } {
+                    provide { Foe.Fs } {
+                        let _: Option<()> = try std.sys.Fs.write_atomic("/d/a", raw("new!"))
+                        Plot.restart()
+                        Plot.truce()
+                        settings_rule()
+                    }
+                }
+            }
+        }
+        r.assert_survived()
+        Plot.begin([], 100)
+        provide { std.sys.MemFs, Foe.Fs } {
+            std.sys.Fs.make_dir_all("/d")?
+            std.sys.Fs.write_atomic("/d/a", raw("new!"))?
+        }
+        let ops = [c.op.clone() for c in Plot.calls()]
+        assert ops.contains("Fs.open_mode_os(/d/.a.blood-tmp-*)") && ops[ops.len() - 1] == "Fs.rename_os(/d/.a.blood-tmp-* -> /d/a)"
+    }
+}
+
+test "only the numbers in names that Blood makes up are left out" {
+    for (path, shown) in [
+        ("/d/.a.blood-tmp-71-3", "/d/.a.blood-tmp-*"),
+        ("/tmp/.job.blood-tmp-71-3/in/x", "/tmp/.job.blood-tmp-*/in/x"),
+        (".a.blood-tmp-1-2.blood-tmp-71-3", ".a.blood-tmp-1-2.blood-tmp-*"),
+        // The rest are nobody's but the user's.
+        ("/d/a.blood-tmp-71-3", "/d/a.blood-tmp-71-3"),
+        ("/d/.a.blood-tmp-71", "/d/.a.blood-tmp-71"),
+        ("/d/.a.blood-tmp-71-3.txt", "/d/.a.blood-tmp-71-3.txt"),
+        ("/d/.a.blood-tmp-71-x", "/d/.a.blood-tmp-71-x"),
+        ("/d/.a.blood-tmp--3", "/d/.a.blood-tmp--3"),
+        ("/d/.blood-tmp-71-3", "/d/.blood-tmp-71-3"),
+        ("/d/.a.tmp-71-3", "/d/.a.tmp-71-3"),
+    ] {
+        assert steady(path) == shown
+        assert label("Fs.read", path) == "Fs.read($shown)"
+        assert paths_in(label("Fs.rename", crip.internal.both(path, "/d/b"))) == [shown.clone(), "/d/b"]
+    }
+}
+
 test "random bytes differ from call to call, even over a fake" {
     provide { Plot.Live, std.sys.Random.Fixed, Foe.Random } {
         Plot.begin([], 100)
