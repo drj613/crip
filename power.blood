@@ -50,6 +50,19 @@ pub fn power_cut() needs { Plot, std.sim.Disk } {
     Plot.note(if fits { lost_text(was, flushed, now) } else { UNFIT.clone() }, others(cut, was, flushed, now, asked, removed))
 }
 
+/// Flushes everything on the disk, as if it had all been written long ago. Call it after set-up that
+/// your program's own code wrote without flushing, or every power cut can lose that as well.
+pub fn settle() needs { std.sim.Disk } {
+    let all = tree()
+    for path in all.files.keys_view() { flush(path) }
+    for dir in all.dirs { flush(dir) }
+}
+priv fn flush(path: str) needs { std.sim.Disk } {
+    let .Ok(.Fd { raw }) = try std.sim.Disk.run(.Open { path: path.clone(), how: .Read }) else { return }
+    let _: Option<std.sim.SimOut> = try std.sim.Disk.run(.Sync { fd: raw })
+    let _: Option<std.sim.SimOut> = try std.sim.Disk.run(.Close { fd: raw })
+}
+
 /// Everything on the disk, by path. A link holds `-> ` and its target.
 priv struct Tree {
     priv files: Map<str, Vec<u8>>,
@@ -71,10 +84,10 @@ priv fn tree() -> Tree needs { std.sim.Disk } {
                 .Dir => left.push(path),
                 .Symlink => {
                     out.links += 1
-                    let to = match try std.sim.Disk.run(.ReadLink { path: path.clone() }) { .Ok(.Text { text }) => text.clone(), _ => "?" }
+                    let to = match (try std.sim.Disk.run(.ReadLink { path: path.clone() })) { .Ok(.Text { text }) => text.clone(), _ => "?" }
                     out.files.insert(path, std.bytes.of_str("-> $to"))
                 },
-                _ => match try std.sim.Disk.run(.Read { path: path.clone() }) {
+                _ => match (try std.sim.Disk.run(.Read { path: path.clone() })) {
                     .Ok(.Bytes { bytes }) => { out.files.insert(path, bytes.clone()) },
                     _ => {},
                 },
@@ -113,6 +126,11 @@ priv fn cut_parts(name: str) -> Option<(str, u64, u64)> {
     .None
 }
 priv fn is_cut(name: str) -> bool { name == LOSE_ALL || cut_parts(name) is .Some(_) }
+/// `gap` for `gap4@2`, which `Options.skip` can name to skip every cut of that kind, or `""`.
+priv fn cut_kind(name: str) -> str {
+    for kind in [LOSE_ALL, LOSE, KEEP, TEAR, ZERO, GAP] { if name == kind || cut_parts(name) is .Some((k, _, _)) && k == kind { return kind.clone() } }
+    ""
+}
 
 /// What to answer each time the disk asks. 0 loses a folder's changed names or a file's changed bytes and 1
 /// keeps them. For a file 2 keeps the first bytes, asking next how many, 3 asks about each sector, and 4 is
@@ -156,17 +174,16 @@ priv fn others(cut: str, was: Tree, flushed: Map<str, Vec<u8>>, now: Tree, asked
 /// Whether the program took something away since it last started that may have been a folder. What it ever
 /// opened, wrote, read or copied to by the same name, or tried to, was a file.
 priv fn took_away(past: Vec<Call>) -> bool {
-    let files = [path_in(c.op) for c in past if ["Fs.open", "Fs.write", "Fs.read", "Fs.copy_file"].any({ op => c.op.starts_with(op) })]
+    let files: Vec<str> = []
+    for c in past { if ["Fs.open", "Fs.write", "Fs.read", "Fs.copy_file"].any({ op => c.op.starts_with(op) }) { for p in paths_in(c.op) { files.push(p.clone()) } } }
     let taken = false
     for c in past {
         if restarts(c) { taken = false }
         let ran = !c.down && !(c.hit is .Some(p) && p.attack is .Refuse)
-        if ran && ["Fs.remove", "Fs.rename", "Fs.exchange"].any({ op => c.op.starts_with(op) }) && !files.contains(path_in(c.op)) { taken = true }
+        if ran && ["Fs.remove", "Fs.rename", "Fs.exchange"].any({ op => c.op.starts_with(op) }) && !paths_in(c.op).any({ p => files.contains(p) }) { taken = true }
     }
     taken
 }
-/// `/a` out of `Fs.open(/a)`.
-priv fn path_in(op: str) -> str { std.text.join(op.split("(")[1..].to_vec(), "(") }
 
 /// The folders in `now` that weren't there in `was`.
 priv fn came_back(was: Tree, now: Tree) -> Vec<str> { [d.clone() for d in now.dirs if !was.dirs.contains(d)] }
