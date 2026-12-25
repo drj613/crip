@@ -101,6 +101,40 @@ test "a program that can't start never runs, and one that ran is never called mi
     }
 }
 
+test "a call names the program's subcommand, and a program that ran is still there the next time" {
+    provide { Plot.Live, Host, Foe.Process } {
+        Plot.begin(one(1, .Refuse, "EMFILE"), 100)
+        let git = std.sys.command("git")
+        git.args = ["-C", "/tmp/x1", "--no-pager", "status", "--porcelain"]
+        let gh = std.sys.command("gh")
+        gh.args = ["Secret9", "a/b", "--json"]
+        // The first never started, so the second can still find that it isn't there.
+        for cmd in [git.clone(), git.clone(), gh, git] { let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd) }
+        assert offers() == [
+            "Process.run_status(git) status: NotFound,Denied,EMFILE / EIO / exit_1,killed / false",
+            "Process.run_status(git) status: NotFound,Denied,EMFILE / EIO / exit_1,killed / false",
+            "Process.run_status(gh): NotFound,Denied,EMFILE / EIO / exit_1,killed / false",
+            "Process.run_status(git) status: EMFILE / EIO / exit_1,killed / false",
+        ]
+        Plot.begin(one(2, .Refuse, "EMFILE"), 100)
+        let _ = std.sys.Process.run_status(std.sys.command("git"))?
+        assert why(try { let _ = std.sys.Process.run_status(std.sys.command("git"))? }) == "Too many open files"
+    }
+}
+
+test "a word after an option isn't shown, as it can be a secret" {
+    provide { Plot.Live, Host, Foe.Process } {
+        let cases: Vec<(Vec<str>, str)> = [(["--password", "hunter"], "Process.run_status(tool)"), (["-p", "hunter", "login"], "Process.run_status(tool) login")]
+        for (args, want) in cases {
+            Plot.begin([], 100)
+            let cmd = std.sys.command("tool")
+            cmd.args = args.clone()
+            let _ = std.sys.Process.run_status(cmd)?
+            assert [c.op.clone() for c in Plot.calls()] == [want.clone()]
+        }
+    }
+}
+
 test "a program that ran can lose its output, and its time limit if it has one" {
     provide { Plot.Live, Host, Foe.Process } {
         let cmd = std.sys.command("git")
@@ -129,6 +163,58 @@ test "ignoring a program's exit status is caught" {
         }
         assert [crip.plan_text(f.plan) for f in r.findings] == ["1:twist:exit_1"]
         assert (r.calls, r.attacks) == (1, 6)
+    }
+}
+
+/// A fake that answers by command.
+priv layer Programs: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = if cmd.program == "git" && cmd.args[0] == "status" { " M notes.txt\n" } else { "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/me" }
+    fn pid() -> u32 { 7 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// One program's own way of going wrong, written by hand: it warns, prints nothing and exits 0.
+priv layer Quiet: std.sys.Process needs { std.sys.Process, Plot } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = std.sys.Process.run_status(cmd)?
+        match Plot.order("${cmd.program} ${cmd.args[0]}", Moves { twist: ["partial"] }) {
+            .Twist { .. } => std.sys.Output { status: out.status, stdout: "", stderr: "warning: could not read everything" },
+            _ => out,
+        }
+    }
+    ..
+}
+
+test "a layer written by hand adds a program's own wrong answers to the ready-made ones" {
+    provide { Plot.Live } {
+        let r = crip.assault("status", .{}) {
+            provide { Host, Foe.Process, Quiet } {
+                let cmd = std.sys.command("git")
+                cmd.args = ["status"]
+                let clean = try {
+                    let out = std.sys.Process.run_status(cmd)?
+                    out.status is .Code { code } && code == 0 && out.stdout.is_empty()
+                } catch { std.sys.IoError { .. } => false }
+                if clean { .Some("called clean") } else { .None }
+            }
+        }
+        assert [crip.plan_text(f.plan) for f in r.findings] == ["2:twist:partial"]
+        assert r.render().contains("    call 1  Process.run_status(git) status\n    call 2  git status  <- twisted: partial, which is allowed but easy to forget\n")
+        assert (r.calls, r.attacks) == (2, 7)
+    }
+}
+
+test "a fake for programs answers by command" {
+    provide { Programs } {
+        let cmd = std.sys.command("git")
+        cmd.args = ["status"]
+        assert std.sys.Process.run_status(cmd)?.stdout == " M notes.txt\n"
     }
 }
 
@@ -195,7 +281,7 @@ priv fn every_fs_call() needs { std.sys.Fs } {
     let _: Option<()> = try std.sys.Fs.set_times("/d/a", t, t)
     let _: Option<()> = try std.sys.Fs.set_times_nofollow("/d/a", t, t)
     let _: Option<()> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/d"))
-    match try std.sys.Fs.open("/d/a", .ReadWrite) { .Err(_) => {}, .Ok(fd) => {
+    match (try std.sys.Fs.open("/d/a", .ReadWrite)) { .Err(_) => {}, .Ok(fd) => {
         let _: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
         let _: Option<()> = try std.sys.Fs.lock(fd, .Unlock)
         let _: Option<u64> = try std.sys.Fs.read_some(fd, mut into)
@@ -208,12 +294,12 @@ priv fn every_fs_call() needs { std.sys.Fs } {
         let _: Option<()> = try std.sys.Fs.truncate(fd, 2)
         let _: Option<()> = try std.sys.Fs.set_times_fd(fd, t, t)
         let _: Option<()> = try std.sys.Fs.sync(fd, .Stable)
-        match try std.sys.Fs.mmap_ro_fd(fd) { .Ok(m) => { let _: Option<()> = try std.ReadMap.close(move m) }, .Err(_) => {} }
-        match try std.sys.Fs.mmap_shm_ro_fd(fd) { .Ok(m) => { let _: Option<()> = try std.SharedReadMap.close(move m) }, .Err(_) => {} }
+        match (try std.sys.Fs.mmap_ro_fd(fd)) { .Ok(m) => { let _: Option<()> = try std.ReadMap.close(move m) }, .Err(_) => {} }
+        match (try std.sys.Fs.mmap_shm_ro_fd(fd)) { .Ok(m) => { let _: Option<()> = try std.SharedReadMap.close(move m) }, .Err(_) => {} }
         fs_close(move fd)
     } }
-    match try std.sys.Fs.mmap_ro_os(o) { .Ok(m) => { let _: Option<()> = try std.ReadMap.close(move m) }, .Err(_) => {} }
-    match try std.sys.Fs.open_mode_os(o, .Read, 384) { .Ok(fd) => { let _ = std.os.into_raw(move fd) }, .Err(_) => {} }
+    match (try std.sys.Fs.mmap_ro_os(o)) { .Ok(m) => { let _: Option<()> = try std.ReadMap.close(move m) }, .Err(_) => {} }
+    match (try std.sys.Fs.open_mode_os(o, .Read, 384)) { .Ok(fd) => { let _ = std.os.into_raw(move fd) }, .Err(_) => {} }
     let _: Option<()> = try std.sys.Fs.remove("/d/a")
     let _: Option<()> = try std.sys.Fs.remove_os(o)
     let _: Option<()> = try std.sys.Fs.remove_tree("/d")
@@ -225,7 +311,8 @@ test "every attack on every file call can be carried out" {
             provide { std.sys.MemFs, Foe.Fs } { every_fs_call(); .None }
         }
         r.assert_survived()
-        assert (r.calls, r.attacks) == (48, 171)
+        // 21 of the calls could be told their file is missing, were it not there.
+        assert (r.calls, r.attacks) == (48, 150)
     }
 }
 
@@ -350,8 +437,8 @@ test "a disk that fills up keeps the first half of the write" {
 test "a lost reply leaves the change made, and a refusal doesn't" {
     provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
         std.sys.Fs.write("/f", [1])?
-        Plot.begin(one(1, .Refuse, "NotFound"), 100)
-        assert why(try std.sys.Fs.remove("/f")) == "No such file or directory"
+        Plot.begin(one(1, .Refuse, "Denied"), 100)
+        assert why(try std.sys.Fs.remove("/f")) == "Permission denied"
         Plot.truce()
         assert std.sys.Fs.exists("/f")?
         Plot.begin(one(1, .Lie, "EIO"), 100)
@@ -369,8 +456,8 @@ test "a rename crosses disks only when the folder changes" {
         std.sys.Fs.rename("/f", "/g")?
         std.sys.Fs.rename("/g", "/d/g")?
         assert offers() == [
-            "Fs.rename(/f): NotFound,Denied / EIO /  / false",
-            "Fs.rename(/g): NotFound,Denied,EXDEV / EIO /  / false",
+            "Fs.rename(/f -> /g): Denied / EIO /  / false",
+            "Fs.rename(/g -> /d/g): Denied,EXDEV / EIO /  / false",
         ]
     }
 }
@@ -388,7 +475,7 @@ test "text can be garbled, an opened file is never lied about, and a close is ne
         std.sys.Fs.close(move fd)?
         fs_close(move std.sys.Fs.open("/new", .CreateNew)?)
         assert offers() == [
-            "Fs.open(/f): NotFound,Denied,EMFILE /  /  / false",
+            "Fs.open(/f): Denied,EMFILE /  /  / false",
             "Fs.close:  / EIO /  / false",
             "Fs.open(/new): NotFound,Denied,EMFILE,Exists /  /  / false",
             "Fs.close:  / EIO /  / false",
@@ -406,12 +493,60 @@ test "a short read of an open file is one byte, and reading a file as text can f
         assert std.sys.Fs.read_some_max(fd, mut got, 4)? == 1
         assert std.sys.Fs.read_some_max(fd, mut got, 4)? == 4
         assert got.to_str()? == "hello"
-        let cases: Vec<(str, str)> = [("NotFound", "No such file or directory"), ("Denied", "Permission denied"), ("EIO", "Input/output error"), ("Malformed", "garbled")]
+        let cases: Vec<(str, str)> = [("Denied", "Permission denied"), ("EIO", "Input/output error"), ("Malformed", "garbled")]
         for (fault, expected) in cases {
             Plot.begin(one(1, .Refuse, fault), 100)
             let said = try { std.sys.Fs.read_text("/f")? } catch { std.sys.IoError { kind, path } => "$path: $kind", std.Malformed { .. } => "garbled" }
             assert said == (if fault == "Malformed" { expected.clone() } else { "/f: $expected" })
         }
+    }
+}
+
+test "a file that is there is never reported missing, and a skip may still name that" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/f", raw("hello"))?
+        Plot.begin(one(2, .Refuse, "NotFound"), 100)
+        assert std.sys.Fs.read_text("/d/f")? == "hello"
+        // The attack isn't carried out.
+        assert std.sys.Fs.read("/d/f")? == raw("hello")
+        let _ = std.sys.Fs.stat("/d/f")?
+        let _ = std.sys.Fs.list("/d")?
+        let _: Option<u64> = try std.sys.Fs.copy_file_with("/d/f", "/d/new", .{})
+        fs_close(move std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/d/f"), .Read, 384)?)
+        let _: Option<Vec<u8>> = try std.sys.Fs.read("/d/none")
+        let _: Option<str> = try std.sys.Fs.read_text("/d/none")
+        let _: Option<u64> = try std.sys.Fs.copy_file_with("/d/none", "/d/f", .{})
+        assert offers() == [
+            "Fs.read_text(/d/f): Denied,EIO,Malformed /  /  / false",
+            "Fs.read(/d/f): Denied,EIO /  /  / false",
+            "Fs.stat(/d/f): Denied /  /  / false",
+            "Fs.list(/d): Denied /  /  / false",
+            "Fs.copy_file_with(/d/new): Denied,ENOSPC / EIO /  / false",
+            "Fs.open_mode_os(/d/f): Denied,EMFILE /  /  / false",
+            "Fs.close:  / EIO /  / false",
+            "Fs.read(/d/none): NotFound,Denied,EIO /  /  / false",
+            "Fs.read_text(/d/none): NotFound,Denied,EIO,Malformed /  /  / false",
+            "Fs.copy_file_with(/d/f): NotFound,Denied,ENOSPC / EIO /  / false",
+        ]
+        assert [c.moves.spared.len() for c in Plot.calls()] == [1, 1, 1, 1, 1, 1, 0, 0, 0, 0]
+        // What is left keeps its own error.
+        Plot.begin(one(1, .Refuse, "Malformed"), 100)
+        assert (try { let _ = std.sys.Fs.read_text("/d/f")?; "ok" } catch { std.sys.IoError { .. } => "io", std.Malformed { .. } => "garbled" }) == "garbled"
+        Plot.begin(one(1, .Refuse, "EIO"), 100)
+        assert why(try { let _ = std.sys.Fs.read("/d/f")? }) == "Input/output error"
+    }
+    provide { Plot.Live } {
+        let r = crip.assault("there", .{ skip: ["Fs.read:NotFound"], honest: ["Fs.stat:NotFound"] }) {
+            provide { std.sys.MemFs, Foe.Fs } {
+                std.sys.Fs.write("/f", [1]) ?? ()
+                let _: Option<Vec<u8>> = try std.sys.Fs.read("/f")
+                let _: Option<std.sys.Stat> = try std.sys.Fs.stat("/f")
+                .None
+            }
+        }
+        r.assert_survived()
+        assert (r.calls, r.attacks) == (3, 6)
     }
 }
 
@@ -621,7 +756,7 @@ test "every attack on a dialled exchange can be carried out" {
         let r = crip.assault("exchange", .{}) {
             provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Foe.Net } {
                 let got = std.bytes.Bytes.new()
-                match try dial() { .Err(_) => {}, .Ok((client, server)) => {
+                match (try dial()) { .Err(_) => {}, .Ok((client, server)) => {
                     let _: Option<()> = try std.sys.Net.send(client, raw("hello"))
                     let _: Option<u64> = try std.sys.Net.recv_upto(server, mut got, 9)
                     let _: Option<()> = try std.sys.Net.shutdown_write(client)
@@ -805,7 +940,7 @@ test "a local socket can be taken, missing, off limits or unattended" {
         Plot.begin(one(1, .Refuse, "Denied"), 100)
         assert opened(try std.sys.Unix.listen_with_mode("/s", 1, 384)) == "/s: Permission denied"
         Plot.begin(one(1, .Refuse, "EMFILE"), 100)
-        let said = match try std.sys.Unix.pair() {
+        let said = match (try std.sys.Unix.pair()) {
             .Ok((a, b)) => { let _ = std.os.into_raw(move a); let _ = std.os.into_raw(move b); "ok" },
             .Err(e) => "${e.kind}",
         }
@@ -870,7 +1005,7 @@ test "a folder on the way to a path can only be missing before a step back up" {
             "Fs.resolve: NotFound,Denied /  /  / false",
         ]
         Plot.begin(one(1, .Refuse, "Denied"), 100)
-        assert why(match try std.sys.Fs.resolve("/d/new") { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }) == "Permission denied"
+        assert why(match (try std.sys.Fs.resolve("/d/new")) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }) == "Permission denied"
     }
 }
 

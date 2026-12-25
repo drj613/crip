@@ -87,6 +87,62 @@ test "a power cut finds each missing flush, and nothing wrong with a save that h
     }
 }
 
+test "a long report on a power cut shows the calls that wrote and renamed what was lost" {
+    provide { Plot.Live } {
+        let r = crip.assault("far apart", .{ target: "power cut" }) {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                std.sys.Fs.write("/d/a", std.bytes.of_str("old!")) ?? ()
+                provide { Disk.Fs } {
+                    for _ in 0..10u64 { let _ = std.sys.Fs.exists("/d/other") ?? false }
+                    save(.FileNotFlushed) ?? ()
+                    for _ in 0..10u64 { let _ = std.sys.Fs.exists("/d/other") ?? false }
+                }
+                crip.power_cut()
+                Plot.truce()
+                save_rule(false)
+            }
+        }
+        assert r.render().contains("  BROKEN: settings are \"\"
+    ... 10 calls
+    call 11  Fs.open(/d/b)
+    call 12  Fs.write_all
+    call 13  Fs.close
+    call 14  Fs.rename(/d/b -> /d/a)
+    call 15  Fs.sync_dir_os(/d)
+    call 16  Fs.exists(/d/other)
+    ... 6 calls
+    call 23  Fs.exists(/d/other)
+    call 24  Fs.exists(/d/other)
+    call 25  Fs.exists(/d/other)
+    call 26  power cut  <- /d/a is empty
+")
+    }
+}
+
+test "set-up that wasn't flushed is lost in a power cut too, unless the scene settles it" {
+    provide { Plot.Live } {
+        let reports = [crip.assault("set-up", .{}) {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                // The program's own code made the folder, the old settings and a file it later removes.
+                std.sys.Fs.create_dir_mode("/d", 448) ?? ()
+                put("/d/a", .Truncate, "old!", false) ?? ()
+                put("/d/gone", .Truncate, "x", true) ?? ()
+                flush_folder() ?? ()
+                std.sys.Fs.remove("/d/gone") ?? ()
+                if settled { crip.settle() }
+                let saved = provide { Disk.Fs } { (try save(.Right)) is .Ok(_) }
+                crip.power_cut()
+                Plot.truce()
+                if std.sys.Fs.exists("/d/gone") ?? true { .Some("a removed file is back") } else { save_rule(saved) }
+            }
+        } for settled in [false, true]]
+        assert !reports[0].findings.is_empty()
+        reports[1].assert_survived()
+        assert reports[1].attacks > 20
+    }
+}
+
 /// What each run of an assault came to, kept from one run to the next.
 priv shareable service Outcomes {
     fn add(what: str)

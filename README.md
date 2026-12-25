@@ -13,7 +13,8 @@ crip: naive checkout: 1 call, 5 attacks, 2 broke it
     also broken by: "1:repeat"  Payments.charge
 ```
 
-> Early and experimental. Built and tested with Blood 0.0.21 on Linux x86-64 only.
+> Early and experimental. Built and tested with Blood 0.0.21 and 0.0.22 on Linux x86-64 only. It loads
+> on 0.0.19 and 0.0.20 too, where its own tests aren't run and `UnixRival` doesn't work.
 
 ## Install
 
@@ -25,6 +26,9 @@ blood pkg add github:drj613/crip@v0.5.0
 
 It needs no capabilities. To try the examples here, clone this repository and run `blood pkg fetch`,
 then `blood test`.
+
+To use a copy in a folder of your own instead, list it as a member in a `workspace.blood` next to your
+package. Blood then wants `toolchain` and `grants` there, not in `package.blood`.
 
 ## Use it
 
@@ -65,7 +69,25 @@ test "checkout never charges twice" {
 - Provide your fakes **inside** the scene, so each run starts clean.
 - Call `crip.Plot.truce()` before checking your rules, or the checks get attacked too.
 - Do the work on one thread. Calls from parallel tasks arrive in a different order each run, which is
-  reported as `DRIFTED`.
+  reported as `DRIFTED`. For code that starts tasks, provide `std.tasks.Tasks.Deterministic`.
+- Check that the scene did its work. If the set-up fails quietly, nothing is saved, no rule breaks, and
+  the test passes. A rule such as "the untouched run saved it", or a call count lower than you
+  expected, shows it.
+- A rule that counts, such as "exactly 3 requests", breaks for correct code too: in an outage the
+  later ones are never sent. Count at most, or only what was said to have worked.
+
+A scene can be a function, shared by several tests. It lists what it needs, and each test provides the
+fakes:
+
+```blood
+priv fn checkout_scene(order: str) -> Option<str> needs { Payments, crip.Plot } {
+    provide { Payments.Rival } { let _: Option<()> = try checkout(order) }
+    crip.Plot.truce()
+    if Payments.taken(order) > 1 { .Some("charged twice") } else { .None }
+}
+
+crip.assault("checkout", .{}) { provide { Payments.Fake } { checkout_scene("order-1") } }.assert_survived()
+```
 
 After a truce, calls aren't attacked, so it's also the place to ask for the work again. A failure should
 never leave something behind that blocks every later try, such as a temporary file or a held lock:
@@ -96,8 +118,9 @@ Error fields are filled from the call's own arguments when the name and type mat
 empty strings and lists, or an enum's first variant.
 
 An outage is tried only after the single refusal broke nothing and a later call could tell the
-difference. It ends at a restart, at the truce, or after failing 100 calls, so code that retries until it
-works isn't stuck. How far it reaches depends on the error's name:
+difference. It ends at a restart, at the truce, after failing 100 calls, or when half of what `max_calls`
+had left is used up, so code that retries until it works isn't stuck. How far it reaches depends on the
+error's name:
 
 - `Timeout`, `Busy`, `Connection`, `Unavailable`, `Offline`, `EIO`, `ENOSPC` and others like them stop
   every call to the service that can report them.
@@ -149,7 +172,8 @@ crip: settings: 5 calls, 17 attacks, 3 broke it
 Writing a second file and renaming it over the first survives them all.
 
 - Restart in every run, crashed or not. Put any recovery your program does on startup after it, and
-  before the truce if you want that attacked as well.
+  before the truce if you want that attacked as well. A restart after the truce works too: the work is
+  crashed, and nothing after it is attacked.
 - Your code sees a crash as an error from every call, and what it answers then means nothing. For a rule
   like "it said saved, so it's there", check `!crip.Plot.crashed()` first.
 - Calls that can't fail but do answer something, such as `debit() -> u64`, still run after a crash, and so
@@ -189,7 +213,7 @@ crip: settings: 5 calls, 31 attacks, 3 broke it
     call 1  Fs.open(/etc/app.new)
     call 2  Fs.write_all
     call 3  Fs.close
-    call 4  Fs.rename(/etc/app.new)
+    call 4  Fs.rename(/etc/app.new -> /etc/app)
     call 5  power cut  <- /etc/app is as it was before
     replay with only: "5:cut:lose2"
     also broken by: "5:cut:lost"  power cut
@@ -197,7 +221,7 @@ crip: settings: 5 calls, 31 attacks, 3 broke it
     call 1  Fs.open(/etc/app.new)
     call 2  Fs.write_all
     call 3  Fs.close
-    call 4  Fs.rename(/etc/app.new)
+    call 4  Fs.rename(/etc/app.new -> /etc/app)
     call 5  power cut  <- /etc/app is empty
     replay with only: "5:cut:lose3"
 ```
@@ -212,7 +236,13 @@ then run it again.
   file. A replay fails when nothing on the disk has that number any more, or the cut loses nothing, but
   crip can't tell when the number now means another file.
 - The untouched run keeps everything, so a broken rule there is a plain bug.
-- Set up the scene with `Fs.write` and `Fs.make_dir_all`, which are flushed at once.
+- Set up the scene with `Fs.write` and `Fs.make_dir_all`, which are flushed at once. If your program's
+  own code does the set-up and doesn't flush, every cut can lose that as well, and break rules that
+  have nothing to do with the work. Call `crip.settle()` after it: all on the disk so far is safe.
+- When the calls are too many to show, the report keeps the last ones that wrote or renamed each lost
+  file, and the two after each, where the flush should be.
+- The disk is stricter than some real ones. Linux's ext4, as usually set up, flushes a new file by itself
+  when it is renamed over an old one. Other file systems don't, and nothing promises it.
 - A bug that needs two separate things lost, and the rest kept, can be missed.
 - `SimDisk` always keeps new folders, and either all or none of the changed names in one folder. It counts
   a sync with `.Ordered` as flushed. Leave its `ordered_volatile` fault off, or `power_cut` traps, and
@@ -271,12 +301,18 @@ crip: withdraw: 2 calls, 4 attacks, 1 broke it
 | Option | Default | Effect |
 |---|---|---|
 | `depth` | `1` | Calls attacked per run. `2` also attacks your recovery, such as the retry. A power cut can follow any of them. |
-| `honest` | `[]` | Errors never used to lie. A `Declined` payment really wasn't taken; a `Timeout` may have been. |
-| `skip` | `[]` | Attacks that can't happen here: an error, a twist or a kind of attack, such as `"Timeout"` or `"repeat"`. `"Fs.list:NotFound"` skips it only on calls whose name contains `Fs.list`. |
+| `honest` | `[]` | Errors never used to lie. A `Declined` payment really wasn't taken; a `Timeout` may have been. `"Fs.rename:EIO"` is honest only on calls whose name contains `Fs.rename`. |
+| `skip` | `[]` | Attacks that can't happen here: an error, a twist or a kind of attack, such as `"Timeout"` or `"repeat"`. `"Fs.list:NotFound"` skips it only on calls whose name contains `Fs.list`. For power cuts, `"cut"` skips them all, and `"lose"`, `"lost"`, `"keep"`, `"tear"`, `"zero"` or `"gap"` one kind. |
 | `target` | `""` | Attacks only calls whose name contains this, such as `"Fs.write"` or `"/orders.json"`. For code that makes too many calls to attack them all. |
 | `only` | `""` | Replays one attack from a report. |
-| `max_runs` | `10_000` | Stops there, and fails, if attacks are left. |
-| `max_calls` | `1_000` | Traps when one run makes more calls, as an endless retry does. |
+| `max_runs` | `10_000` | Stops there, and fails, if attacks are left. The report still has what was found. |
+| `max_calls` | `1_000` | Traps when one run makes more calls, as an endless retry does. The trap names a function that says which limit it was. |
+
+`skip` is for what can't happen at all. `honest` is for an error that can happen, but only when the call
+really didn't.
+
+Blood stops a test after 30 seconds, and then there is no report. `depth: 2` on a scene with many calls
+can take longer: give `blood test` a `--timeout`, pick calls with `target`, or lower `max_runs`.
 
 To see how much was tried when a test passes, wrap the assault in `dbg` and run
 `blood test --show-output`:
@@ -286,8 +322,16 @@ dbg(crip.assault("settings", .{}) { ... }).assert_survived()
 // crip: settings: 5 calls, 13 attacks, 0 broke it
 ```
 
+Take the `dbg` out again when the test fails, or the report is printed several times.
+
 Reports group attacks that broke the same rule, and in long runs show only the calls around each attack.
-Each finding's `calls` has them all.
+Each finding's `calls` has them all. A rule broken by many attacks lists the first few. With `depth: 2`,
+an attack that includes a shorter one already listed for the same rule is only counted. The report's
+`findings` has every one.
+
+Once an attack breaks a rule, crip tries nothing after it: no second attack, and no power cut. The
+report then says `NOT TRIED`. So a small rule that breaks often can hide a worse one. Fix it, or check
+the worst rule first, and run again.
 
 `assert_survived` also fails when nothing was attacked, whether because no call went through a rival or
 because `skip`, `target` and `depth` left nothing to try, when a rule was broken before any attack,
@@ -352,6 +396,14 @@ Each derive writes a layer named after its service, so `crip.FsRival` on `Foe` w
 - Errors are named by cause: `NotFound`, `ENOSPC`, `ECONNRESET`.
 - Each call is attacked only in ways the real service allows. A program that ran is never `NotFound`,
   `Fs.read_at` is never short, and closing is never refused.
+- A file that is there is never reported `NotFound`, nor is a program that has already run in the scene.
+  To have something else delete a file, use [`meanwhile`](#someone-else-at-work).
+- A program's calls are named by their first plain word too, as in `Process.run_status(git) status`, so
+  `target` and `skip` can pick one. A word right after an option isn't shown, as it can be a secret.
+- Input that is `closed` looks just like its normal end. A program that reads until the end needs
+  `skip: ["closed"]`.
+- Giving the tested code a layer can make Blood refuse a borrowed path in it, such as
+  `make_dir_all(path[0..i])`, with `view_escapes`. Add `.clone()`.
 - `accept` finds nobody waiting only on a listener set not to wait with `Net.set_nonblocking`, through the
   rival.
 - What can't be undone lasts: a reset connection stays dead until you close it, and lost time stays lost.
@@ -370,7 +422,43 @@ ffi: .Some { value: Ffi { symbols: [] } }
 
 Some of Blood's helpers skip the service and ask for a private permit that no rival can pass on.
 `std.sys.run_bytes`, `spawn_io` and the others that start programs without `run_status` fail `Denied`
-under a `ProcessRival` layer, and file watchers are off under an `FsRival` one.
+under a `ProcessRival` layer, and file watchers are off under an `FsRival` one. `run_capture_batch`
+isn't attacked either: in the scene, run the commands one at a time with `run_status`.
+
+There is no ready-made fake for programs. Write one that answers by command:
+
+```blood
+priv layer Programs: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = if cmd.program == "git" && cmd.args[0] == "status" { " M notes.txt\n" } else { "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/me" }
+    fn pid() -> u32 { 7 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+```
+
+Provide the rival after it. `ProcessRival` knows only what any program can
+do. What one program does wrong, such as printing a warning and half its answer and still exiting 0, is
+yours to add, in a layer between the rival and your code:
+
+```blood
+priv layer Quiet: std.sys.Process needs { std.sys.Process, crip.Plot } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = std.sys.Process.run_status(cmd)?
+        match crip.Plot.order("${cmd.program} ${cmd.args[0]}", .{ twist: ["partial"] }) {
+            .Twist { .. } => std.sys.Output { status: out.status, stdout: "", stderr: "warning: could not read everything" },
+            _ => out,
+        }
+    }
+    ..
+}
+```
+
+The name given to `order` is yours too. Leave secrets and temporary paths out of it.
 
 ## Databases and HTTP
 
@@ -427,7 +515,8 @@ priv layer Mail.Rival: post.Mail needs { post.Mail, crip.Plot } {
 }
 ```
 
-`Moves` lists what the real service could do, as `refuse`, `lie`, `twist` and `repeat`. The number in
+`Moves` lists what the real service could do, as `refuse`, `lie`, `twist` and `repeat`. `spared` names
+errors left out of `refuse` this time, so that a `skip` naming one isn't called unknown. The number in
 `.Refuse { fault }`, `.Lie { fault }` or `.Twist { twist }` is a position in the matching list. List an
 error under `lie` only if the call can have happened anyway: a program that ran can't then be `NotFound`.
 When an answer can't change during a run, ask with `crip.Plot.order_once`.
@@ -444,7 +533,9 @@ attacks one call at a time. You can put a rival over it.
 - It finds broken rules, not all bugs. A rule you don't write can't break.
 - Two people are only interleaved between calls, and only by [`meanwhile`](#someone-else-at-work).
 - Scenes must make the same calls every run: no threads, real clock or outside state.
-- There are no rivals for `Tasks`, `Gen`, extern services or the test and simulation controls.
+- There are no rivals for `Tasks`, `Gen`, extern services or the test and simulation controls. To attack
+  code that calls C, put a plain service of your own in front of the extern one, with the errors it can
+  report, and derive `crip.Rival` on that.
 - Tests run on the native engine (the default), not `--engine vm`, so `--fuzz` doesn't work with it.
 - `repeat` skips operations with a `mut` parameter. `lie` and `repeat` skip ones that return a linear
   value, and `repeat` skips ones that take one.

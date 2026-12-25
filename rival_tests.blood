@@ -32,7 +32,7 @@ priv layer Locks.Fake: Locks {
 }
 
 priv fn spend(move k: Key) { let Key { .. } = move k }
-priv fn settle(move s: Slot) { match move s { .Empty => (), .Held { key } => spend(move key) } }
+priv fn settle_slot(move s: Slot) { match move s { .Empty => (), .Held { key } => spend(move key) } }
 
 test "a call that takes or answers something that can't be copied is never repeated, dropped or lied about" {
     provide { Plot.Live, Locks.Fake, Locks.Rival } {
@@ -45,7 +45,7 @@ test "a call that takes or answers something that can't be copied is never repea
         Locks.turn(move (2, Key { id: 4 }))
         Locks.hand(move (3, "three"))
         Locks.check()?
-        settle(move Locks.slot()?)
+        settle_slot(move Locks.slot()?)
         let can = [(c.op.clone(), !c.moves.lie.is_empty(), c.moves.repeat, c.moves.drop) for c in Plot.calls()]
         assert can == [
             ("Locks.pair", false, false, false),
