@@ -54,7 +54,7 @@ test "a transaction that loses its connection is over, and one that finds a lock
             provide { std.sys.Clock.Fixed, sql.sqlite.Memory, foe.Db } {
                 let id = sql.Db.begin(.Deferred)?
                 assert (try sql.Db.run(.In(id), .Exec, "CREATE TABLE a(n INTEGER)", [], 0)) is .Err(_)
-                let saw = match try sql.Db.commit(id) { .Ok(_) => "fine", .Err(e) => if e is .Transaction { "Transaction" } else { "other" } }
+                let saw = match (try sql.Db.commit(id)) { .Ok(_) => "fine", .Err(e) => if e is .Transaction { "Transaction" } else { "other" } }
                 assert saw == after
                 if after != "fine" { sql.Db.rollback(id)? }
                 // The next transaction starts afresh.
@@ -92,7 +92,7 @@ test "a batch can stop halfway, and a statement's reply can be lost" {
 }
 
 priv fn insert(tx: sql.TxScope) -> str needs { sql.Db } {
-    match try sql.Db.run(tx, .Exec, "INSERT INTO a\n  VALUES (1)", [], 0) { .Ok(_) => "ok", .Err(.Connection) => "Connection", .Err(.Busy) => "Busy", .Err(.Timeout) => "Timeout", .Err(_) => "other" }
+    match (try sql.Db.run(tx, .Exec, "INSERT INTO a\n  VALUES (1)", [], 0)) { .Ok(_) => "ok", .Err(.Connection) => "Connection", .Err(.Busy) => "Busy", .Err(.Timeout) => "Timeout", .Err(_) => "other" }
 }
 
 test "outside a transaction, a call works again after one that failed" {
@@ -199,7 +199,7 @@ test "a refused request is never sent, names its address, and a body can come in
         crip.Plot.begin([.{ at: 1, attack: .Refuse, fault: "Connect" }], 100)
         provide { http.Client.Stub(.empty()), foe.Client } {
             http.ClientStubCtrl.on_get("/list", 200, "one two")
-            match try http.Client.get(url) {
+            match (try http.Client.get(url)) {
                 .Err(.Request { method, url: about, kind }) => assert method is .Get && about == url && kind is .Connect { .. },
                 _ => assert false,
             }
@@ -310,7 +310,7 @@ test "a reply that broke off stays broken until it is closed" {
                 for broken in [true, false] {
                     let (_, _, body) = http.OpenedResponse.into_parts(move http.Client.open(http.ClientRequest.get("https://x.test/list"))?)
                     for _ in 0..2u64 {
-                        let said = match try http.Client.read_body(mut body, 99) {
+                        let said = match (try http.Client.read_body(mut body, 99)) {
                             .Ok(_) => "",
                             .Err(.Request { kind, .. }) => if kind is .BodyRead { .. } { "BodyRead" } else if kind is .Timeout { .. } { "Timeout" } else { "other" },
                             .Err(_) => "other",
@@ -329,7 +329,7 @@ test "only a request that changes something can lose its reply" {
         crip.Plot.begin([], 100)
         let url = "https://x.test/a"
         for req in [http.ClientRequest.get(url), http.ClientRequest.head(url), http.ClientRequest.post(url), http.ClientRequest.delete(url)] {
-            match try http.Client.open(req) { .Ok(r) => { let (_, _, body) = http.OpenedResponse.into_parts(move r); let _: Option<()> = try http.Client.close_body(move body) }, .Err(_) => {} }
+            match (try http.Client.open(req)) { .Ok(r) => { let (_, _, body) = http.OpenedResponse.into_parts(move r); let _: Option<()> = try http.Client.close_body(move body) }, .Err(_) => {} }
         }
         assert http.Client.execute_all([], 0).is_empty()
         let asked = [(c.op.clone(), c.moves.refuse.len(), c.moves.lie.len()) for c in crip.Plot.calls() if c.op != "Client.close_body"]

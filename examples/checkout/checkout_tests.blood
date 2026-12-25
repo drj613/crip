@@ -41,3 +41,18 @@ test "the keyed retry survives, even when its retry is attacked too" {
         }.assert_survived()
     }
 }
+
+/// One scene for several tests. It lists what it needs, and each test provides the fakes.
+priv fn keyed_scene(order: str) -> Option<str> needs { Payments, crip.Plot } {
+    provide { Payments.Rival } { let _: Option<()> = try pay_keyed(order, 4_999) }
+    crip.Plot.truce()
+    if Payments.taken(order) > 1 { .Some("charged twice") } else { .None }
+}
+
+test "a scene can be a function that several tests share" {
+    provide { crip.Plot.Live } {
+        for order in ["order-1", "order-2"] {
+            crip.assault("keyed $order", .{ honest: ["Declined"] }) { provide { Payments.Fake } { keyed_scene(order) } }.assert_survived()
+        }
+    }
+}
