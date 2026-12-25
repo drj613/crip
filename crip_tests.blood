@@ -264,6 +264,11 @@ test "a list can name what crip's own rivals do in other scenes, but not a typo"
             assert unknown(.{ skip: [typo.clone()] }) == .Some(typo.clone())
             assert unknown(.{ honest: [typo.clone()] }) == .Some(typo.clone())
         }
+        // One that this very call, or another of the same service, never reports is a mistake too.
+        for typo in ["Fs.write:NotFound", "Fs.write:short", "Fs.stat:ENOSPC", "Fs.stat:EIO", "Fs.rename:Exists", "Db.rollback:Busy", "Clock.now:set_back"] {
+            assert unknown(.{ skip: [typo.clone()] }) == .Some(typo.clone())
+            assert unknown(.{ honest: [typo.clone()] }) == .Some(typo.clone())
+        }
         // Nothing but an error can lie, so nothing else can be honest.
         for name in ["short", "Env.var:unset", "Fs.list:crash", "half"] { assert unknown(.{ honest: [name.clone()] }) == .Some(name.clone()) }
     }
@@ -914,7 +919,8 @@ test "a call can say how many ways a crash can leave it partly done" {
         }
         // The crash before it, and the two partway, numbered on from the only lie.
         assert r.attacks == 3 && [(plan_text(f.plan), f.rule.clone()) for f in r.findings] == [("1:crash:left0", "part 1"), ("1:crash:left1", "part 2")]
-        assert assault("gone", .{ only: "1:crash:left2" }) { let _ = Plot.order("Bin.empty", .{ refuse: ["Full"], left: 2 }); .None }.problem is .Some(.StaleReplay { .. })
+        assert assault("gone", .{ only: "1:crash:left2" }) { let _ = Plot.order("Bin.empty", .{ refuse: ["Full"], left: 2 }); .None }.render()
+            .contains("call 1 is Bin.empty, which now has only 2 ways to be left partly done")
     }
 }
 

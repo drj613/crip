@@ -452,6 +452,10 @@ test "files and folders removed but not flushed can come back" {
         for i in 1..7u64 { std.sys.Fs.remove_tree("/d/e$i")? }
         let note = cut_once("lost").0
         assert note.count(" is back") == 4 && note.ends_with(" is back, and 2 more folders")
+        std.sys.Fs.make_dir_all("/d/.e.blood-tmp-71-3")?
+        flush_folder()?
+        std.sys.Fs.remove("/d/.e.blood-tmp-71-3")?
+        assert cut_once("lost").0.contains("/d/.e.blood-tmp-* is back")
     }
 }
 
