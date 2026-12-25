@@ -97,8 +97,8 @@ priv fn near_hit(calls: Vec<Call>, i: u64) -> bool {
     false
 }
 
-/// The last calls before each power cut that name a file it lost, or one that was renamed to it, and
-/// the two calls after each of them. They show whether the file was flushed.
+/// The last two calls before each power cut that changed a file it lost, or one that was renamed to it,
+/// and the two calls after each of them. They show whether the file was flushed.
 priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
     let out: Vec<u64> = []
     for cut in 0..calls.len() {
@@ -111,7 +111,7 @@ priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
                 i -= 1
                 if calls[i].op == CUT { break }
                 let paths = paths_in(calls[i].op)
-                if !paths.any({ p => names.contains(p) }) { continue }
+                if !CHANGES.any({ op => calls[i].op.starts_with(op) }) || !paths.any({ p => names.contains(p) }) { continue }
                 found += 1
                 if paths.len() == 2 && names.contains(paths[1]) { names.push(paths[0].clone()) }
                 for j in i..std.num.min(i + 3, cut) { out.push(j) }
@@ -120,7 +120,8 @@ priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
     }
     out
 }
-priv const LOST_CALLS: u64 = 4
+priv const LOST_CALLS: u64 = 2
+priv const CHANGES: Vec<str> = ["Fs.open", "Fs.write", "Fs.append", "Fs.create", "Fs.copy", "Fs.rename", "Fs.exchange", "Fs.remove", "Fs.truncate", "Fs.link", "Fs.symlink"]
 
 priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
 
