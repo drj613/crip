@@ -237,6 +237,70 @@ test "a name no call can report is pointed out" {
     }
 }
 
+/// The entry that a scene with one `Fs.write` and one call to a service of its own calls unknown, if it does.
+priv fn unknown(options: Options) -> Option<str> needs { Plot } {
+    let r = assault("shared list", options) {
+        let _ = Plot.order("Fs.write(/a)", .{ refuse: ["ENOSPC"] })
+        let _ = Plot.order("Shop.pay", .{ refuse: ["TimeOut"], repeat: true })
+        .None
+    }
+    if r.problem is .Some(.NoSuchFault { name }) { .Some(name.clone()) } else if r.survived() { .None } else { .Some(r.render()) }
+}
+
+test "a list can name what crip's own rivals do in other scenes, but not a typo" {
+    provide { Plot.Live } {
+        // `NotFound` alone will do, as the scene uses `Fs`. Of a service it doesn't use, the entry says which.
+        for name in ["NotFound", "Fs.stat:NotFound", "Fs:EXDEV", "Process:EMFILE", "Db.commit:Timeout", "TimeOut"] {
+            assert unknown(.{ honest: [name.clone()] }) is .None
+            assert unknown(.{ skip: [name.clone()] }) is .None
+        }
+        for name in ["short", "Env.var:unset", "Fs.list:crash", "Net:outage", "half", "left0", "Fs.remove_tree:left2", "Shop.pay:repeat"] {
+            assert unknown(.{ skip: [name.clone()] }) is .None
+        }
+        for typo in [
+            "NotFuond", "Fs.stta:NotFound", "Fs.stat:NotFuond", "F:NotFound", "Fs.stat.x:NotFound", "fs.stat:NotFound",
+            "Fs.stta:crash", "TimedOut", "Timeout", "unset", "Shop.pay:NotFound", "Shop.pya:TimeOut", "Shop.pya:repeat", "Fs.stat(/b):NotFound", "leftover",
+        ] {
+            assert unknown(.{ skip: [typo.clone()] }) == .Some(typo.clone())
+            assert unknown(.{ honest: [typo.clone()] }) == .Some(typo.clone())
+        }
+        // One that this very call, or another of the same service, never reports is a mistake too.
+        for typo in ["Fs.write:NotFound", "Fs.write:short", "Fs.stat:ENOSPC", "Fs.stat:EIO", "Fs.rename:Exists", "Db.rollback:Busy", "Clock.now:set_back"] {
+            assert unknown(.{ skip: [typo.clone()] }) == .Some(typo.clone())
+            assert unknown(.{ honest: [typo.clone()] }) == .Some(typo.clone())
+        }
+        // Nothing but an error can lie, so nothing else can be honest.
+        for name in ["short", "Env.var:unset", "Fs.list:crash", "half"] { assert unknown(.{ honest: [name.clone()] }) == .Some(name.clone()) }
+    }
+}
+
+/// A service in front of C code, which answers -1 when it fails.
+priv shareable service Device { fn flush(fd: i32) -> i32 }
+priv layer Device.Fake: Device { fn flush(_fd: i32) -> i32 { 0 } }
+priv layer Device.Rival: Device needs { Device, Plot } {
+    fn flush(fd: i32) -> i32 {
+        if Plot.order("Device.flush", .{ refuse: ["EIO"] }) is .Refuse { .. } { -1 } else { Device.flush(fd) }
+    }
+    ..
+}
+
+test "a rival written by hand can answer with an error code" {
+    provide { Plot.Live } {
+        for careful in [true, false] {
+            let r = assault("flush", .{}) {
+                provide { Device.Fake, Device.Rival } {
+                    let code = Device.flush(3)
+                    let said_saved = !careful || code == 0
+                    Plot.restart()
+                    if said_saved && code != 0 && !Plot.crashed() { .Some("said saved, but the flush failed") } else { .None }
+                }
+            }
+            // Refused and crashed.
+            assert r.attacks == 2 && r.findings.len() == (if careful { 0 } else { 1 })
+        }
+    }
+}
+
 test "a target limits the attacks to matching calls, and must match something" {
     provide { Plot.Live } {
         let r = assault("aimed", .{ target: "load" }) { twice() }
@@ -833,16 +897,30 @@ test "different calls are noticed even when the attack still happens" {
 }
 
 test "plans round-trip through text, and nonsense is refused" {
-    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short", "1:crash+5:crash:half", "2:outage:Timeout", "2:outage:Timeout:3", "4:meanwhile"] {
+    for text in ["1:repeat", "2:lie:Timeout", "1:refuse:Error.Busy+3:repeat", "4:twist:short", "1:crash+5:crash:half", "2:outage:Timeout", "2:outage:Timeout:3", "4:meanwhile", "3:crash:left0", "3:crash:left12"] {
         let .Some(plan) = parse_plan(text) else { assert false; return }
         assert plan_text(plan) == text
     }
-    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:half:x", "1:outage:Timeout:0", "1:outage:Timeout:x", "1:refuse:Timeout:2", "1:meanwhile:x", "5", "1:crash:half:2", "1:outage:Timeout:2:3"] {
+    for text in ["", "lie", "0:repeat", "1:lie", "1:lie:", "1:twist", "1:repeat:x", "x:repeat", "2:repeat+1:repeat", "1:hug:X", "1:outage", "1:crash:", "1:crash:all", "1:crash:left", "1:crash:leftover", "1:crash:left1:2", "1:crash:half:x", "1:outage:Timeout:0", "1:outage:Timeout:x", "1:refuse:Timeout:2", "1:meanwhile:x", "5", "1:crash:half:2", "1:outage:Timeout:2:3"] {
         assert parse_plan(text) is .None
     }
     provide { Plot.Live } {
         let r = assault("typo", .{ only: "1:lei:Timeout" }) { .None }
         assert r.problem is .Some(.BadReplay { .. }) && r.attacks == 0
+    }
+}
+
+test "a call can say how many ways a crash can leave it partly done" {
+    provide { Plot.Live } {
+        let r = assault("parts", .{ skip: ["refuse", "lie"] }) {
+            let got = Plot.order("Bin.empty", .{ refuse: ["Full"], lie: ["Full"], left: 2 })
+            Plot.restart()
+            if got is .Lie { fault } { .Some("part $fault") } else { .None }
+        }
+        // The crash before it, and the two partway, numbered on from the only lie.
+        assert r.attacks == 3 && [(plan_text(f.plan), f.rule.clone()) for f in r.findings] == [("1:crash:left0", "part 1"), ("1:crash:left1", "part 2")]
+        assert assault("gone", .{ only: "1:crash:left2" }) { let _ = Plot.order("Bin.empty", .{ refuse: ["Full"], left: 2 }); .None }.render()
+            .contains("call 1 is Bin.empty, which now has only 2 ways to be left partly done")
     }
 }
 

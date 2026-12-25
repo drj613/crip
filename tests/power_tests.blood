@@ -309,6 +309,27 @@ test "a folder removed but not flushed can come back" {
     }
 }
 
+test "a lost temporary file has the same name in the report's note as in its calls" {
+    provide { Plot.Live } {
+        let r = crip.assault("left over", .{ skip: ["refuse", "lie", "crash"] }) {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                provide { Disk.Fs } {
+                    let _: Option<()> = try put("/d/.a.blood-tmp-71-3", .Truncate, "new!", false)
+                    for _ in 0..20 { let _ = text_of("/d/a") }
+                }
+                crip.power_cut()
+                Plot.truce()
+                if text_of("/d/.a.blood-tmp-71-3") == "new!" { .None } else { .Some("lost") }
+            }
+        }
+        let text = r.render()
+        assert text.contains("power cut  <- /d/.a.blood-tmp-* is empty") || text.contains("power cut  <- /d/.a.blood-tmp-* is gone")
+        // Found again in a long run only because both names are the same.
+        assert text.contains("    call 1  Fs.open(/d/.a.blood-tmp-*)\n    call 2  Fs.write_all\n")
+    }
+}
+
 test "replaying a cut that no longer does anything says so" {
     provide { Plot.Live } {
         let cases: Vec<(str, bool, bool)> = [
@@ -431,6 +452,10 @@ test "files and folders removed but not flushed can come back" {
         for i in 1..7u64 { std.sys.Fs.remove_tree("/d/e$i")? }
         let note = cut_once("lost").0
         assert note.count(" is back") == 4 && note.ends_with(" is back, and 2 more folders")
+        std.sys.Fs.make_dir_all("/d/.e.blood-tmp-71-3")?
+        flush_folder()?
+        std.sys.Fs.remove("/d/.e.blood-tmp-71-3")?
+        assert cut_once("lost").0.contains("/d/.e.blood-tmp-* is back")
     }
 }
 

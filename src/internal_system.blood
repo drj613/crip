@@ -28,7 +28,23 @@ priv fn sparing(op: str, refuse: Vec<str>, spared: Vec<str>, moves: Moves) -> Or
     }
 }
 
-priv fn label(op: str, what: str) -> str { if what.is_empty() { op.clone() } else { "$op($what)" } }
+priv fn label(op: str, what: str) -> str { if what.is_empty() { op.clone() } else { "$op(${steady(what)})" } }
+
+/// `path`, with the numbers left out of the temporary names that Blood makes up, as those differ from run to
+/// run: `/d/.a.blood-tmp-*` for `/d/.a.blood-tmp-71-3`. Any other name stays as it is.
+priv fn steady(path: str) -> str {
+    if !path.contains(TEMP) { return path.clone() }
+    std.text.join([steady_name(name) for name in path.split("/")], "/")
+}
+priv const TEMP: str = ".blood-tmp-"
+priv fn steady_name(name: str) -> str {
+    let parts = name.split(TEMP)
+    let last = parts.len() - 1
+    let start = std.text.join(parts[0..last].to_vec(), TEMP)
+    let numbers = parts[last].split("-")
+    let made_up = start.starts_with(".") && numbers.len() == 2 && numbers.all({ n => !n.is_empty() && std.bytes.of_str(n).all({ b => b >= 48 && b <= 57 }) })
+    if made_up { "$start$TEMP*" } else { name.clone() }
+}
 
 /// The last attack to hit `op` since the program last started or `until` was last called, or `""`. Some
 /// answers bind later ones: a closed pipe doesn't reopen.
@@ -146,7 +162,7 @@ priv const RUN_LIE: str = "EIO"
 priv fn run_lies(cmd: std.sys.Command) -> str { if cmd.timeout_ns > 0 { "${RUN_LIE},TimedOut" } else { RUN_LIE.clone() } }
 
 pub fn crip.internal.run_order(cmd: std.sys.Command) -> Order needs { Plot } {
-    let program = "Process.run_status(${cmd.program})"
+    let program = label("Process.run_status", cmd.program)
     // A program that has run is still there, and still allowed, the next time.
     let ran = !Plot.truced() && Plot.past([program.clone()]).any({ c =>
         c.op.starts_with(program) && !c.down && !(c.hit is .Some(p) && (p.attack is .Refuse || p.attack is .Outage || p.attack is .Crash))
@@ -196,7 +212,7 @@ pub fn crip.internal.run_killed(move out: std.sys.Output) -> std.sys.Output {
 pub fn crip.internal.os_name(path: std.path.OsPath) -> str { path.to_str_lossy() }
 
 /// What a report calls a rename: `/a -> /b`.
-pub fn crip.internal.both(from: str, to: str) -> str { "$from$ARROW$to" }
+pub fn crip.internal.both(from: str, to: str) -> str { "${steady(from)}$ARROW${steady(to)}" }
 priv const ARROW: str = " -> "
 /// The files a call names: `/a` and `/b` for `Fs.rename(/a -> /b)`, and none for `Fs.close`.
 priv fn paths_in(op: str) -> Vec<str> {
@@ -205,6 +221,50 @@ priv fn paths_in(op: str) -> Vec<str> {
     let inside = std.text.join(parts[1..].to_vec(), "(")
     let named: str = inside[0..inside.len() - 1].clone()
     named.split(ARROW)
+}
+
+/// Asks about removing a folder and all in it, which a crash can stop partway. The folder itself always goes
+/// last, so it is left with nothing in it, or with any one of the first few things that were.
+pub fn crip.internal.tree_order(path: str) -> Order needs { Plot, std.sys.Fs } {
+    let n = if Plot.truced() { 0 } else { inside(path).len() }
+    // With only one thing to remove, leaving it is the same as not having begun.
+    Plot.order(label("Fs.remove_tree", path), Moves { refuse: ["Denied"], lie: ["EIO"], left: if n < 2 { n } else { 1 + std.num.min(n, LEFT_TRIED) } })
+}
+priv const LEFT_TRIED: u64 = 8
+
+/// Removes all that is in the folder at `path` but thing number `keep`, counting from 1, or all of it for 0.
+pub fn crip.internal.leave_tree(path: str, keep: u64) needs { Plot, std.sys.Fs } {
+    let names = inside(path)
+    for i in 0..names.len() {
+        // This removes a link and not what it points to.
+        if i + 1 != keep { std.sys.Fs.remove_tree(std.path.join_in(std.path.host_flavor(), path, names[i])) ?? () }
+    }
+    // Some things may refuse to go, or have names that `inside` can't tell.
+    let rest = match (try std.sys.Fs.list_lossless(path)) {
+        .Ok(l) => { let all = [e.name.clone() for e in l.entries]; for _ in l.invalid { all.push("a name that isn't text") }; all },
+        .Err(_) => inside(path),
+    }
+    Plot.note(match rest.len() {
+        0 => "only the empty folder was left",
+        1 => "only ${steady_name(rest[0])} was left in it",
+        n => "$n things were left in it",
+    }, [])
+}
+
+/// The names in the folder at `path`, files first, as one of those often says that the rest is there. Empty
+/// for a link, and for what `Fs.remove_tree` refuses to remove: `/`, `.` and `..`.
+priv fn inside(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let os = std.path.host_flavor()
+    if std.path.file_name_view_in(os, path) is .None { return [] }
+    // With a slash at its end, a link would answer for the folder it points to.
+    if !((try std.sys.Fs.stat(std.path.trim_dir_in(os, path))) is .Ok(s) && s.kind is .Dir) { return [] }
+    let all = std.sys.Fs.list(path) ?? []
+    let files = [e.name.clone() for e in all if !(e.kind is .Dir)]
+    let folders = [e.name.clone() for e in all if e.kind is .Dir]
+    files.sort()
+    folders.sort()
+    for f in folders { files.push(f.clone()) }
+    files
 }
 
 /// Renaming can cross from one disk to another only when the folder changes.
@@ -269,7 +329,7 @@ pub fn crip.internal.read_order(op: str, max: u64) -> Order needs { Plot } {
 }
 
 pub fn crip.internal.text_order(path: str, there: bool) -> Order needs { Plot } {
-    sparing("Fs.read_text($path)", ["NotFound", "Denied", "EIO", "Malformed"], if there { ["NotFound"] } else { [] }, Moves {})
+    sparing(label("Fs.read_text", path), ["NotFound", "Denied", "EIO", "Malformed"], if there { ["NotFound"] } else { [] }, Moves {})
 }
 /// Whether the refusal is `Malformed`, which isn't an `IoError`.
 pub fn crip.internal.text_garbled(fault: u64) -> bool { fault == 3 }

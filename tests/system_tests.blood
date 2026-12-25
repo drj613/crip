@@ -305,6 +305,19 @@ priv fn every_fs_call() needs { std.sys.Fs } {
     let _: Option<()> = try std.sys.Fs.remove_tree("/d")
 }
 
+/// What the calls so far can do that `KNOWN` doesn't list, as in `Fs.stat:EIO`.
+priv fn unlisted() -> Vec<str> needs { Plot } {
+    let out: Vec<str> = []
+    for c in Plot.calls() {
+        let call: str = c.op.split("(")[0].clone()
+        for list in [c.moves.refuse.clone(), c.moves.lie.clone(), c.moves.spared.clone()] {
+            for name in list { if !is_known(call, name, false, false, []) { out.push("$call:$name") } }
+        }
+        for name in c.moves.twist { if !is_known(call, name, false, true, []) { out.push("$call:$name") } }
+    }
+    out
+}
+
 test "every attack on every file call can be carried out" {
     provide { Plot.Live } {
         let r = crip.assault("files", .{}) {
@@ -313,6 +326,9 @@ test "every attack on every file call can be carried out" {
         r.assert_survived()
         // 21 of the calls could be told their file is missing, were it not there.
         assert (r.calls, r.attacks) == (48, 150)
+        // Each could also be named in the list of a scene that makes no such call.
+        provide { std.sys.MemFs, Foe.Fs } { Plot.begin([], 100); every_fs_call() }
+        assert unlisted() == []
     }
 }
 
@@ -369,6 +385,135 @@ test "a crash halfway through a write is caught, and a rename survives it" {
                 }
             }
         }.assert_survived()
+    }
+}
+
+/// Clears out the folder `/d/old` and makes it again. `owner` in it says that it is ours to remove.
+priv fn clear_old() -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("/d/old") ?? true {
+        if !(std.sys.Fs.exists("/d/old/owner") ?? false) { return false }
+        if (try std.sys.Fs.remove_tree("/d/old")) is .Err(_) { return false }
+    }
+    std.sys.Fs.make_dir_all("/d/old") ?? ()
+    std.sys.Fs.write("/d/old/owner", raw("me")) ?? ()
+    true
+}
+
+test "a crash halfway through removing a folder leaves it empty, or with one thing in it" {
+    provide { Plot.Live } {
+        let r = crip.assault("clear", .{ target: "Fs.remove_tree" }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/d/old/a") ?? ()
+                for name in ["owner", "z", "a/deep"] { std.sys.Fs.write("/d/old/$name", raw("x")) ?? () }
+                provide { Foe.Fs } {
+                    let _ = clear_old()
+                    Plot.restart()
+                    Plot.truce()
+                    if clear_old() { .None } else { .Some("can never clear it again") }
+                }
+            }
+        }
+        // Refused, lied about, and five crashes: before it, and with nothing, `owner`, `z` or `a` left.
+        assert r.attacks == 7
+        assert [plan_text(f.plan) for f in r.findings] == ["3:crash:left0", "3:crash:left2", "3:crash:left3"]
+        assert r.render().contains("Fs.remove_tree(/d/old)  <- crashed: part of it ran, then nothing until the restart  <- only the empty folder was left\n")
+        assert r.findings[1].calls[2].note == "only z was left in it" && r.findings[2].calls[2].note == "only a was left in it"
+    }
+}
+
+/// Follows a link with a slash after it, as a real disk does and `MemFs` doesn't.
+priv layer RealLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(behind(path)?)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(behind(dir)?)? }
+    ..
+}
+priv fn behind(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "/d/s/" { std.sys.Fs.read_link("/d/s")? } else { path.clone() }
+}
+
+test "removing a folder partway never follows a link or touches anything outside it" {
+    provide { Plot.Live, std.sys.MemFs, RealLinks, Foe.Fs } {
+        for keep in 0..3u64 {
+            std.sys.Fs.remove_tree("/d")?
+            std.sys.Fs.make_dir_all("/d/old")?
+            std.sys.Fs.make_dir_all("/d/out")?
+            std.sys.Fs.write("/d/out/f", raw("mine"))?
+            std.sys.Fs.write("/d/old/a", raw("x"))?
+            std.sys.Fs.symlink("/d/out", "/d/old/link")?
+            Plot.begin(one(1, .Crash, "left$keep"), 100)
+            assert (try std.sys.Fs.remove_tree("/d/old/")) is .Err(_)
+            Plot.truce()
+            assert [e.name.clone() for e in std.sys.Fs.list("/d/old")?] == (if keep == 0 { [] } else if keep == 1 { ["a"] } else { ["link"] })
+            assert std.sys.Fs.read_text("/d/out/f")? == "mine"
+        }
+        // A link goes in one step, even with a slash after it, as does all but a folder with something in it.
+        for path in ["/d/s", "/d/s/", "/d/none", "/d/nowhere", "/d/out/f", "/", "/d/out/.", "/d/old/..", "."] {
+            Plot.truce()
+            std.sys.Fs.make_dir_all("/d/none")?
+            if !((try std.sys.Fs.read_link("/d/s")) is .Ok(_)) { std.sys.Fs.symlink("/d/out", "/d/s")? }
+            if !(std.sys.Fs.exists("/d/out/f")?) { std.sys.Fs.write("/d/out/f", raw("mine"))? }
+            Plot.begin(one(1, .Crash, "left0"), 100)
+            let _: Option<()> = try std.sys.Fs.remove_tree(path)
+            let c = Plot.calls()[0]
+            assert (path.clone(), c.moves.left, c.hit.is_some()) == (path.clone(), 0, false)
+        }
+    }
+}
+
+/// Can't remove `stuck`, and says that a name in the folder isn't text.
+priv layer Stubborn: std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/stuck") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        let l = std.sys.Fs.list_lossless(dir)?
+        std.os.DirListing { entries: l.entries.clone(), invalid: [[255]] }
+    }
+    ..
+}
+
+test "the note about a folder removed partway says what is really left" {
+    provide { Plot.Live, std.sys.MemFs, Stubborn, Foe.Fs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/a", raw("x"))?
+        Plot.begin(one(1, .Crash, "left0"), 100)
+        assert (try std.sys.Fs.remove_tree("/d")) is .Err(_)
+        assert Plot.calls()[0].note == "only a name that isn't text was left in it"
+        Plot.truce()
+        std.sys.Fs.write("/d/a", raw("x"))?
+        std.sys.Fs.write("/d/stuck", raw("x"))?
+        Plot.begin(one(1, .Crash, "left0"), 100)
+        assert (try std.sys.Fs.remove_tree("/d")) is .Err(_)
+        assert Plot.calls()[0].note == "2 things were left in it"
+    }
+}
+
+test "one entry leaves out a folder that was made but reported failed" {
+    provide { Plot.Live } {
+        let r = crip.assault("make", .{ honest: ["Fs.make_dir_all:EIO"] }) {
+            provide { std.sys.MemFs, Foe.Fs } {
+                let said = try std.sys.Fs.make_dir_all("/d")
+                Plot.truce()
+                if said is .Err(_) && (std.sys.Fs.exists("/d") ?? false) { .Some("made, but said it failed") } else { .None }
+            }
+        }
+        r.assert_survived()
+    }
+}
+
+test "only the first few things in a large folder are left behind" {
+    provide { Plot.Live, std.sys.MemFs, Foe.Fs } {
+        for (n, states) in [(1u64, 1u64), (2, 3), (8, 9), (20, 9)] {
+            std.sys.Fs.remove_tree("/d")?
+            std.sys.Fs.make_dir_all("/d")?
+            for i in 0..n { std.sys.Fs.write("/d/f$i", raw("x"))? }
+            Plot.begin([], 100)
+            std.sys.Fs.remove_tree("/d")?
+            assert Plot.calls()[0].moves.left == states
+            assert !(std.sys.Fs.exists("/d")?)
+            Plot.truce()
+        }
     }
 }
 
@@ -769,6 +914,7 @@ test "every attack on a dialled exchange can be carried out" {
         }
         r.assert_survived()
         assert (r.calls, r.attacks) == (10, 18)
+        assert unlisted() == []
     }
 }
 
@@ -910,6 +1056,48 @@ test "logging can be switched and a span can go unrecorded" {
     }
 }
 
+test "a shared list knows what the other ready-made rivals do" {
+    provide { Plot.Live, std.sys.Env.Test, Host, Foe.Env, Foe.Process } {
+        Plot.begin([], 100)
+        let _ = std.sys.Env.var("HOME")
+        let cmd = std.sys.command("git")
+        cmd.timeout_ns = 5
+        for _ in 0..2 { let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd) }
+        let _: Option<str> = try std.sys.Process.self_path()
+        assert (Plot.calls().len(), unlisted()) == (4, [])
+    }
+    provide { Plot.Live, std.sys.Random.Fixed, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Clock.Test, std.Log.Null, Foe.Random, Foe.Dns, Foe.TlsRoots, Foe.Clock, Foe.Log } {
+        Plot.begin([], 100)
+        let _: Option<Vec<u8>> = try std.sys.Random.bytes(4)
+        let _: Option<Vec<str>> = try std.sys.Dns.resolve("a.test")
+        let _ = try std.sys.TlsRoots.system_roots()
+        let _ = (std.sys.Clock.now(), std.sys.Clock.wall())
+        std.sys.Clock.sleep(std.time.Duration { ns: 5 })
+        let _ = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: 0 })
+        let _ = std.Log.enabled(.Info, "db")
+        match std.Log.begin_span(.Info, "db", .None, "query", []) { .Some(o) => std.Log.end_span(move o, .Ok, []), .None => {} }
+        assert (Plot.calls().len(), unlisted()) == (9, [])
+    }
+    provide { Plot.Live, std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Signals.Test, Foe.Stdio, Foe.Poll, Foe.Signals } {
+        let got = std.bytes.Bytes.new()
+        Plot.begin([], 100)
+        let _: Option<u64> = try std.sys.Stdio.read_in(mut got)
+        let _: Option<u64> = try std.sys.Stdio.read_in_max(mut got, 9)
+        let _: Option<()> = try std.sys.Stdio.write_out(raw("a"))
+        let _: Option<()> = try std.sys.Stdio.write_err_bytes(raw("a"))
+        let _ = std.sys.Stdio.is_tty(1)
+        let p = std.sys.Poll.open()?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.register(mut p, 3, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(0))?
+        std.sys.Poll.close(mut p)?
+        let w = std.sys.Signals.open([.Int])?
+        let _: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(w)
+        std.sys.Signals.close(move w)?
+        assert (Plot.calls().len(), unlisted()) == (12, [])
+    }
+}
+
 // --- Unix and Tty
 
 /// Hands out descriptors that name nothing, which is all a rival needs.
@@ -933,6 +1121,7 @@ test "a local socket can be taken, missing, off limits or unattended" {
         Plot.begin([], 100)
         assert opened(try std.sys.Unix.connect("/s")) == "ok"
         assert offers() == ["Unix.connect(/s): NotFound,Denied,ECONNREFUSED /  /  / false"]
+        assert unlisted() == []
         Plot.begin(one(1, .Refuse, "ECONNREFUSED"), 100)
         assert opened(try std.sys.Unix.connect("/s")) == "/s: Connection refused"
         Plot.begin(one(1, .Refuse, "EADDRINUSE"), 100)
@@ -965,7 +1154,9 @@ test "a terminal can have no width, or not be a terminal" {
         Plot.begin(one(1, .Refuse, "ENOTTY"), 100)
         assert (try std.sys.Tty.raw_mode(fd)) is .Err(_)
         Plot.begin([], 100)
+        let _: Option<std.sys.Winsize> = try std.sys.Tty.winsize(fd)
         if (try std.sys.Tty.raw_mode(fd)) is .Ok(mode) { assert why(try std.sys.Tty.restore(fd, mode)) == "ok" } else { assert false }
+        assert unlisted() == []
         let _ = std.os.into_raw(move fd)
     }
 }
@@ -978,6 +1169,117 @@ test "each temporary file gets a new name, even over a fake" {
         assert Plot.calls().is_empty()
         Plot.begin([], 100)
         assert std.sys.Fs.temp_seed("/a") == first
+    }
+}
+
+/// Counts up for as long as a test runs, as the numbers a real disk puts in temporary names do.
+priv shareable service Ticks { fn next() -> u64 }
+priv layer Ticks.Live: Ticks {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    fn next() -> u64 { n.with_mutex { v => { v += 1; v } } }
+}
+priv layer RealNames: std.sys.Fs needs { std.sys.Fs, Ticks } {
+    fn temp_seed(_leaf: str) -> (i32, u64) { (4711, Ticks.next() * 1000) }
+    ..
+}
+
+test "temporary names that differ from run to run are no reason for a run to have drifted" {
+    provide { Plot.Live, Ticks.Live } {
+        let r = crip.assault("atomic", .{ depth: 2 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                std.sys.Fs.write("/d/a", raw("old!")) ?? ()
+                provide { RealNames } {
+                    provide { Foe.Fs } {
+                        let _: Option<()> = try std.sys.Fs.write_atomic("/d/a", raw("new!"))
+                        Plot.restart()
+                        Plot.truce()
+                        settings_rule()
+                    }
+                }
+            }
+        }
+        r.assert_survived()
+        Plot.begin([], 100)
+        provide { std.sys.MemFs, Foe.Fs } {
+            std.sys.Fs.make_dir_all("/d")?
+            std.sys.Fs.write_atomic("/d/a", raw("new!"))?
+        }
+        let ops = [c.op.clone() for c in Plot.calls()]
+        assert ops.contains("Fs.open_mode_os(/d/.a.blood-tmp-*)") && ops[ops.len() - 1] == "Fs.rename_os(/d/.a.blood-tmp-* -> /d/a)"
+    }
+}
+
+test "only the numbers in names that Blood makes up are left out" {
+    for (path, shown) in [
+        ("/d/.a.blood-tmp-71-3", "/d/.a.blood-tmp-*"),
+        ("/tmp/.job.blood-tmp-71-3/in/x", "/tmp/.job.blood-tmp-*/in/x"),
+        (".a.blood-tmp-1-2.blood-tmp-71-3", ".a.blood-tmp-1-2.blood-tmp-*"),
+        // The rest are nobody's but the user's.
+        ("/d/a.blood-tmp-71-3", "/d/a.blood-tmp-71-3"),
+        ("/d/.a.blood-tmp-71", "/d/.a.blood-tmp-71"),
+        ("/d/.a.blood-tmp-71-3.txt", "/d/.a.blood-tmp-71-3.txt"),
+        ("/d/.a.blood-tmp-71-x", "/d/.a.blood-tmp-71-x"),
+        ("/d/.a.blood-tmp--3", "/d/.a.blood-tmp--3"),
+        ("/d/.blood-tmp-71-3", "/d/.blood-tmp-71-3"),
+        ("/d/.a.tmp-71-3", "/d/.a.tmp-71-3"),
+    ] {
+        assert steady(path) == shown
+        assert label("Fs.read", path) == "Fs.read($shown)"
+        assert paths_in(label("Fs.rename", crip.internal.both(path, "/d/b"))) == [shown.clone(), "/d/b"]
+    }
+    provide { Plot.Live, std.sys.MemFs, Host, Foe.Fs, Foe.Process } {
+        Plot.begin([], 100)
+        let _: Option<str> = try std.sys.Fs.read_text("/d/.a.blood-tmp-71-3")
+        let _ = std.sys.Process.run_status(std.sys.command("/d/.a.blood-tmp-71-3"))?
+        assert [c.op.clone() for c in Plot.calls()] == ["Fs.read_text(/d/.a.blood-tmp-*)", "Process.run_status(/d/.a.blood-tmp-*)"]
+    }
+}
+
+priv shareable service Names { fn next() -> str }
+priv layer Names.Counted: Names needs { Plot } {
+    fn next() -> str { "job-${Plot.fresh()}" }
+}
+
+test "names a program makes up are new within a run, and the same in every run" {
+    provide { Plot.Live } {
+        let r = crip.assault("jobs", .{}) {
+            provide { std.sys.MemFs, Names.Counted } {
+                std.sys.Fs.make_dir_all("/d") ?? ()
+                provide { Foe.Fs } { for _ in 0..2 { let _: Option<()> = try std.sys.Fs.create_dir_mode("/d/${Names.next()}", 448) } }
+                Plot.truce()
+                if (std.sys.Fs.list("/d") ?? []).len() > 2 { .Some("too many") } else { .None }
+            }
+        }
+        r.assert_survived()
+        assert [c.op.clone() for c in Plot.calls()] == ["Fs.create_dir_mode(/d/job-1)", "Fs.create_dir_mode(/d/job-2)"]
+    }
+}
+
+/// Saves in place of the old settings, then clears away the backup. Whether a failure to do that counts as
+/// one is the mistake.
+priv fn save_and_tidy(text: str, strict: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.copy_file_with("/d/a", "/d/backup", .{})?
+    save_aside(text, false)?
+    if strict { std.sys.Fs.remove("/d/backup")? } else { std.sys.Fs.remove("/d/backup") ?? () }
+}
+
+test "the rule that what failed changed nothing finds work that fails after its change" {
+    provide { Plot.Live } {
+        for strict in [true, false] {
+            let r = crip.assault("save", .{ skip: ["lie"] }) {
+                provide { std.sys.MemFs } {
+                    std.sys.Fs.make_dir_all("/d") ?? ()
+                    std.sys.Fs.write("/d/a", raw("old!")) ?? ()
+                    let failed = provide { Foe.Fs } { (try save_and_tidy("new!", strict)) is .Err(_) }
+                    Plot.restart()
+                    Plot.truce()
+                    let text = std.sys.Fs.read_text("/d/a") ?? ""
+                    if failed && !Plot.crashed() && text != "old!" { .Some("said it failed, but it saved") } else { settings_rule() }
+                }
+            }
+            if strict { assert [f.rule.clone() for f in r.findings if f.plan[0].attack is .Refuse] == ["said it failed, but it saved"] } else { r.assert_survived() }
+        }
     }
 }
 

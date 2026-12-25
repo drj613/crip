@@ -1,0 +1,102 @@
+/// What crip's own rivals can do, so that one list of `honest` or `skip` can serve several scenes.
+namespace crip
+
+/// Some operations of a service crip has a rival for, the errors that every one of them can report, and
+/// their twists. When a rival changes, so must its row here.
+priv struct Known {
+    priv service: str,
+    priv ops: str,
+    priv errors: str = "",
+    priv twists: str = "",
+}
+
+priv const KNOWN: Vec<Known> = [
+    .{ service: "Env", ops: "var", twists: "unset,empty" },
+    .{ service: "Process", ops: "run_status", errors: "NotFound,Denied,EMFILE,EIO,TimedOut", twists: "exit_1,killed" },
+    .{ service: "Process", ops: "self_path", errors: "NotFound" },
+    .{ service: "Process", ops: "kill", errors: "ESRCH,EPERM" },
+    .{ service: "Fs", ops: "read_text", errors: "NotFound,Denied,EIO,Malformed" },
+    .{ service: "Fs", ops: "read,read_into,read_into_os", errors: "NotFound,Denied,EIO" },
+    .{ service: "Fs", ops: "read_some,read_some_max", errors: "EIO", twists: "short" },
+    .{ service: "Fs", ops: "write_all,write_at", errors: "ENOSPC" },
+    .{ service: "Fs", ops: "write,write_os,make_dir_all", errors: "Denied,ENOSPC,EIO" },
+    .{ service: "Fs", ops: "rename,rename_os,exchange", errors: "NotFound,Denied,EXDEV,EIO" },
+    .{ service: "Fs", ops: "lock", errors: "WouldBlock" },
+    .{ service: "Fs", ops: "list,list_lossless,stat,stat_os,stat_follow_os,read_link,resolve,set_times,set_times_nofollow", errors: "NotFound,Denied" },
+    .{ service: "Fs", ops: "exists,exists_os", errors: "Denied" },
+    .{ service: "Fs", ops: "remove,remove_os", errors: "NotFound,Denied,EIO" },
+    .{ service: "Fs", ops: "remove_tree", errors: "Denied,EIO" },
+    .{ service: "Fs", ops: "create_dir_mode,create_dir_mode_os", errors: "Exists,Denied,ENOSPC,EIO" },
+    .{ service: "Fs", ops: "link_os,symlink", errors: "Exists,Denied,EIO" },
+    .{ service: "Fs", ops: "copy_file_with", errors: "NotFound,Denied,ENOSPC,EIO" },
+    .{ service: "Fs", ops: "open,open_mode_os", errors: "NotFound,Denied,EMFILE,Exists" },
+    .{ service: "Fs", ops: "sync", errors: "EIO,ENOSPC" },
+    .{ service: "Fs", ops: "stat_fd,size,sync_dir_os,read_at,truncate,close", errors: "EIO" },
+    .{ service: "Fs", ops: "mmap_ro_os", errors: "NotFound,Denied,ENOMEM" },
+    .{ service: "Fs", ops: "mmap_ro_fd,mmap_shm_ro_fd", errors: "ENOMEM" },
+    .{ service: "Fs", ops: "set_times_fd", errors: "EPERM" },
+    .{ service: "Net", ops: "send", errors: "BrokenPipe,ECONNRESET" },
+    .{ service: "Net", ops: "send_from,send_vectored2", errors: "BrokenPipe,ECONNRESET", twists: "short" },
+    .{ service: "Net", ops: "send_to", errors: "ENETUNREACH", twists: "lost" },
+    .{ service: "Net", ops: "recv_upto", errors: "ECONNRESET", twists: "short,closed" },
+    .{ service: "Net", ops: "local_addrs", twists: "offline" },
+    .{ service: "Net", ops: "socket", errors: "EMFILE" },
+    .{ service: "Net", ops: "listen,bind", errors: "EADDRINUSE,Denied" },
+    .{ service: "Net", ops: "connect,connect_fd", errors: "ECONNREFUSED,TimedOut,EHOSTUNREACH" },
+    .{ service: "Net", ops: "connect_start", errors: "EHOSTUNREACH,EMFILE" },
+    .{ service: "Net", ops: "connect_finish", errors: "ECONNREFUSED,TimedOut" },
+    .{ service: "Net", ops: "shutdown_write", errors: "ENOTCONN" },
+    .{ service: "Net", ops: "join_multicast_v4", errors: "EADDRNOTAVAIL" },
+    .{ service: "Net", ops: "set_mark", errors: "Denied" },
+    .{ service: "Net", ops: "accept,accept_nonblocking", errors: "WouldBlock,ECONNABORTED,EMFILE" },
+    .{ service: "Net", ops: "close", errors: "EIO" },
+    .{ service: "Unix", ops: "listen,listen_with_mode", errors: "EADDRINUSE,Denied" },
+    .{ service: "Unix", ops: "connect", errors: "NotFound,Denied,ECONNREFUSED" },
+    .{ service: "Unix", ops: "accept", errors: "ECONNABORTED,EMFILE" },
+    .{ service: "Unix", ops: "pair,pair_nonblocking", errors: "EMFILE" },
+    .{ service: "Unix", ops: "peer", errors: "ENOTCONN" },
+    .{ service: "Stdio", ops: "read_in,read_in_max", errors: "EIO", twists: "short,closed" },
+    .{ service: "Stdio", ops: "write_out,write_err_bytes,write_err_bytes_no_sigpipe", errors: "BrokenPipe,ENOSPC" },
+    .{ service: "Stdio", ops: "is_tty", twists: "flipped" },
+    .{ service: "Clock", ops: "now", twists: "pause" },
+    .{ service: "Clock", ops: "wall", twists: "set_back,set_ahead" },
+    .{ service: "Clock", ops: "sleep", twists: "oversleep" },
+    .{ service: "Clock", ops: "zone_offset", errors: "NotFound" },
+    .{ service: "Random", ops: "bytes", errors: "EIO" },
+    .{ service: "Dns", ops: "resolve", errors: "NotFound,TemporaryFailure,ServerFailure", twists: "dead_first" },
+    .{ service: "Poll", ops: "open", errors: "EMFILE" },
+    .{ service: "Poll", ops: "register", errors: "ENOMEM,ENOSPC" },
+    .{ service: "Poll", ops: "wait", twists: "early" },
+    .{ service: "Poll", ops: "close", errors: "EIO" },
+    .{ service: "Signals", ops: "open", errors: "EMFILE" },
+    .{ service: "Signals", ops: "try_recv,wait", twists: "none" },
+    .{ service: "Signals", ops: "close", errors: "EIO" },
+    .{ service: "Tty", ops: "winsize", errors: "ENOTTY", twists: "zero" },
+    .{ service: "Tty", ops: "raw_mode", errors: "ENOTTY" },
+    .{ service: "Tty", ops: "restore", errors: "EIO" },
+    .{ service: "TlsRoots", ops: "system_roots", errors: "NotFound,Denied" },
+    .{ service: "Caps", ops: "query", twists: "no,denied" },
+    .{ service: "HostTelemetry", ops: "sample", twists: "no_signal,throttled" },
+    .{ service: "Log", ops: "enabled", twists: "flipped" },
+    .{ service: "Log", ops: "begin_span", twists: "none" },
+    .{ service: "Db", ops: "run,run_batch,begin,commit,run_savepoint", errors: "Connection,Busy,Timeout" },
+    .{ service: "Db", ops: "exec_script", errors: "Connection,Busy" },
+    .{ service: "Db", ops: "rollback", errors: "Connection" },
+    .{ service: "Client", ops: "open", errors: "Connect,Timeout,Transport" },
+    .{ service: "Client", ops: "read_body", errors: "BodyRead,Timeout", twists: "short" },
+    .{ service: "Client", ops: "execute_all", errors: "Connect,Transport" },
+]
+
+/// Whether crip knows an entry of `honest` or `skip` although no call in this scene fits it: `name` has to be
+/// one the service reports, or with `any`, one it doesn't have to. `call` is `Fs.list` or `Fs`. When it is
+/// empty, the scene has to use the service, or a mistake in the name of your own error could pass for one
+/// of these.
+priv fn is_known(call: str, name: str, any: bool, twists: bool, calls: Vec<Call>) -> bool {
+    let parts = call.split(".")
+    KNOWN.any({ k =>
+        let fits = any || names(k.errors).contains(name) || (twists && names(k.twists).contains(name))
+        let used = if call.is_empty() { calls.any({ c => service_of(c.op) == k.service }) }
+            else { parts[0] == k.service && (parts.len() == 1 || (parts.len() == 2 && names(k.ops).contains(parts[1]))) }
+        fits && used
+    })
+}
