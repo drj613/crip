@@ -382,7 +382,11 @@ Reports group attacks that broke the same rule, and in long runs show only the c
 Each finding's `calls` has them all. When many attacks broke a rule, those on calls in a row share a line, as in
 `calls 28 to 43 in 42 ways`, and only the first few lines are shown. With `depth: 2`, an attack that includes a
 shorter one already listed for the same rule is only counted. Power cuts come last. The report's `findings` has
-every one.
+every one, in the order they were tried.
+
+The attack shown in full is the first one tried, and one attack comes before two. If that is a crash, the report
+shows the middle one of the calls where a crash broke the rule, leaving out those before the work had changed
+anything. Dying that early breaks many rules, but explains little.
 
 Once an attack breaks a rule, crip tries nothing after it: no second attack, and no power cut. The
 report then says `NOT TRIED`. So a small rule that breaks often can hide a worse one. Fix it, or check

@@ -1270,3 +1270,53 @@ test "a report says when the scene restarts but its calls only look" {
         assert !short.only_looked && short.headline() == "crip: short: 1 call, 1 attack, 0 broke it"
     }
 }
+
+/// The lines about what broke rule `rule`: its replay, and the other attacks.
+priv fn replays(r: Report, rule: str) -> Vec<str> {
+    let lines = r.render().split("BROKEN: $rule\n")[1].split("  BROKEN")[0].split("\n")
+    [l.trim().clone() for l in lines if l.contains("replay with") || l.contains("also broken")]
+}
+
+/// Two calls that only look, then three that change something, then a restart. The rule breaks under the attacks
+/// in `bad`, and the answer is the plans that broke it, as they were tried, and the report's lines about them.
+priv fn broken_by(bad: Vec<str>) -> (Vec<str>, Vec<str>) needs { Plot } {
+    let r = assault("work", .{ depth: 2 }) {
+        for op in ["Fs.open(/in)", "Fs.read_at(/in)", "Fs.write(/out/1)", "Fs.write(/out/2)", "Fs.write(/out/3)"] {
+            let _ = Plot.order(op, Moves { refuse: ["EIO"], lie: ["EIO"], half: if op.starts_with("Fs.write") { "EIO" } else { "" } })
+        }
+        Plot.restart()
+        if bad.contains(Plot.plan()) { .Some("bad") } else { .None }
+    }
+    ([plan_text(f.plan) for f in r.findings], replays(r, "bad"))
+}
+
+test "of the crashes that broke a rule, the report shows one from the middle of the work" {
+    provide { Plot.Live } {
+        let cases: Vec<(Vec<str>, str)> = [
+            // Before anything was changed there is nothing better.
+            (["1:crash"], "1:crash"),
+            (["1:crash", "2:crash", "3:crash"], "1:crash"),
+            (["1:crash", "4:crash"], "4:crash"),
+            (["1:crash", "2:crash", "3:crash", "4:crash", "4:crash:half", "5:crash", "5:crash:half"], "5:crash"),
+            (["1:crash", "3:crash", "3:crash:half"], "3:crash:half"),
+            // A single refusal that was found first stays first, however many crashes follow.
+            (["1:refuse:EIO", "1:crash", "4:crash", "5:crash"], "1:refuse:EIO"),
+            (["1:crash", "3:refuse:EIO", "4:crash"], "4:crash"),
+        ]
+        for (bad, shown) in cases {
+            let (found, lines) = broken_by(bad)
+            // None is lost, and they stay in the order they were tried.
+            assert found == bad
+            assert lines[0] == "replay with only: \"$shown\"" && lines.len() == bad.len()
+            for b in bad { assert b == shown || lines.any({ l => l.starts_with("also broken by: \"$b\"") }) }
+        }
+    }
+}
+
+test "one attack is shown before two, even when it was tried later" {
+    provide { Plot.Live } {
+        let (found, lines) = broken_by(["1:refuse:EIO+2:refuse:EIO", "4:outage:EIO"])
+        assert found == ["1:refuse:EIO+2:refuse:EIO", "4:outage:EIO"]
+        assert lines == ["replay with only: \"4:outage:EIO\"", "also broken by: \"1:refuse:EIO+2:refuse:EIO\"  Fs.open(/in), Fs.read_at(/in)"]
+    }
+}
