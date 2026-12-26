@@ -56,8 +56,9 @@ pub struct Moves {
     pub repeat: bool = false,
     /// The error in `lie` that leaves the call half done, if one does, so that a crash can too.
     pub half: str = "",
-    /// How many states a crash partway through can leave behind, for a call that takes many things away one
-    /// by one: `crash:left0`, `crash:left1` and so on. Each arrives as a `Lie`, numbered on from those in `lie`.
+    /// How many states a crash partway through can leave behind, for a call that does its work bit by bit, such
+    /// as taking many things away: `crash:left0`, `crash:left1` and so on. Each arrives as a `Lie`, numbered on
+    /// from those in `lie`.
     pub left: u64 = 0,
     /// Whether the call answers nothing and has no errors, so that a crash can leave it out.
     pub drop: bool = false,

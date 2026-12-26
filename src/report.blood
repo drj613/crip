@@ -221,11 +221,12 @@ priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
     out
 }
 priv const LOST_CALLS: u64 = 3
-priv const CHANGES: Vec<str> = ["Fs.open", "Fs.write", "Fs.append", "Fs.create", "Fs.copy", "Fs.rename", "Fs.exchange", "Fs.remove", "Fs.truncate", "Fs.link", "Fs.symlink"]
+priv const CHANGES: Vec<str> = ["Fs.open", "Fs.write", "Fs.append", "Fs.create", "Fs.copy", "Fs.rename", "Fs.exchange", "Fs.remove", "Fs.truncate", "Fs.link", "Fs.symlink", WRITES]
 
 priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
 
 priv fn strike_text(s: Strike, op: str, moves: Moves) -> str {
+    if op.starts_with(WRITES) && !s.fault.is_empty() { return halfway_text(s) }
     match s.attack {
         // The request ran and was answered. Only this read of the answer's body didn't.
         .Refuse => if op == "Client.read_body" { "broke off: the rest of the reply never came, reported ${s.fault}" } else { "refused: never ran, reported ${s.fault}" },

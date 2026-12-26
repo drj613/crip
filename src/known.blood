@@ -13,6 +13,7 @@ priv struct Known {
 priv const KNOWN: Vec<Known> = [
     .{ service: "Env", ops: "var", twists: "unset,empty" },
     .{ service: "Process", ops: "run_status", errors: "NotFound,Denied,EMFILE,EIO,TimedOut", twists: "exit_1,killed" },
+    .{ service: "Process", ops: "writes", twists: "half_exit_1,half_killed,half_timed_out" },
     .{ service: "Process", ops: "self_path", errors: "NotFound" },
     .{ service: "Process", ops: "kill", errors: "ESRCH,EPERM" },
     .{ service: "Fs", ops: "read_text", errors: "NotFound,Denied,EIO,Malformed" },

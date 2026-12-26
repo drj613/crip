@@ -1,0 +1,263 @@
+/// Fake programs that write a file and can stop halfway, and programs on a simulated disk.
+namespace crip
+
+@derive(FsRival, ProcessRival) priv struct Tool {}
+
+/// Answers every program with success, having done nothing.
+priv layer Idle: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/me" }
+    fn pid() -> u32 { 7 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Writes `new movie` to the path it is given.
+priv layer Encoder: std.sys.Process needs { std.sys.Process, std.sys.Fs, Plot } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "encoder" { return std.sys.Process.run_status(cmd)? }
+        crip.run_writing(cmd, cmd.args[0], b"new movie")?
+    }
+    ..
+}
+
+/// The same program from before [[run_writing]]: it can only do all of its work.
+priv layer WholeEncoder: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Fs.write(cmd.args[0], b"new movie")?
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+/// Has the encoder write `path`, straight into it or beside it first.
+priv fn make_movie(path: str, beside: bool) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let to = if beside { "$path.part" } else { path.clone() }
+    if !((try std.sys.Process.run_status(encoder_to(to))) is .Ok(out) && out.status is .Code { code: 0 }) { return false }
+    !beside || (try std.sys.Fs.rename(to, path)) is .Ok(_)
+}
+priv fn encoder_to(path: str) -> std.sys.Command {
+    let cmd = std.sys.command("encoder")
+    cmd.args = [path.clone()]
+    cmd
+}
+
+priv fn old_or_new(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? "nothing"
+    if text == "old movie" || text == "new movie" { .None } else { .Some("the movie is \"$text\"") }
+}
+
+test "a program that stops halfway through a file is caught, and writing beside it first isn't" {
+    provide { Plot.Live } {
+        for beside in [false, true] {
+            let r = crip.assault("movie", .{}) {
+                provide { std.sys.MemFs, Idle, Encoder } {
+                    std.sys.Fs.write("/movie", b"old movie") ?? ()
+                    let made = provide { Tool.Fs, Tool.Process } { make_movie("/movie", beside) }
+                    if crip.Plot.untouched() && !made { return .Some("the untouched run made no movie") }
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    old_or_new("/movie")
+                }
+            }
+            if beside { r.assert_survived(); continue }
+            assert [plan_text(f.plan) for f in r.findings] == ["2:twist:half_exit_1", "2:twist:half_killed", "2:crash:left0"]
+            // As the README shows it.
+            assert r.render() == "crip: movie: 3 calls, 10 attacks, 3 broke it
+  BROKEN: the movie is \"new \"
+    call 1  Process.run_status(encoder)
+    call 2  Process.writes(/movie)  <- stopped halfway: half of the file was written, then it exited 1
+    call 3  restart
+    replay with only: \"2:twist:half_exit_1\"
+    also broken by: \"2:twist:half_killed\"  Process.writes(/movie)
+    also broken by: \"2:crash:left0\"  Process.writes(/movie)
+"
+        }
+    }
+}
+
+test "without a call of its own, a fake program is only seen to do all of its work or none" {
+    provide { Plot.Live } {
+        let r = crip.assault("whole", .{}) {
+            provide { std.sys.MemFs, Idle, WholeEncoder } {
+                std.sys.Fs.write("/movie", b"old movie") ?? ()
+                let _ = provide { Tool.Fs, Tool.Process } { make_movie("/movie", false) }
+                crip.Plot.restart()
+                crip.Plot.truce()
+                old_or_new("/movie")
+            }
+        }
+        r.assert_survived()
+    }
+}
+
+/// Runs the encoder on `/out/movie`, and answers what it said, then what is in the file.
+priv fn encode(limit: bool) -> str needs { std.sys.Process, std.sys.Fs } {
+    let cmd = encoder_to("/out/movie")
+    if limit { cmd.timeout_ns = 5 }
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let said = match ran { .Ok(out) => "${out.status} ${out.stderr.trim()}".trim().clone(), .Err(e) => "$e" }
+    "$said, then \"${std.sys.Fs.read_text("/out/movie") ?? "nothing"}\""
+}
+
+test "a program that writes a file can stop at half of it with a failing exit, by a signal, or out of time" {
+    provide { Plot.Live, std.sys.MemFs, Idle, Encoder } {
+        std.sys.Fs.make_dir_all("/out")?
+        let cases: Vec<(Vec<Strike>, bool, str)> = [
+            ([], false, "code(0), then \"new movie\""),
+            (one_twist("half_exit_1"), false, "code(1), then \"new \""),
+            (one_twist("half_killed"), false, "signal(9), then \"new \""),
+            (one_twist("half_timed_out"), true, "encoder: Operation timed out, then \"new \""),
+            ([Strike { at: 1, attack: .Crash, fault: "left0" }], false, "encoder: Permission denied, then \"new \""),
+        ]
+        for (plan, limit, want) in cases {
+            std.sys.Fs.write("/out/movie", b"an older, longer movie")?
+            Plot.begin(plan, 100)
+            let got = encode(limit)
+            assert got == want
+            assert Plot.calls()[0].op == "Process.writes(/out/movie)" && Plot.calls()[0].hit.is_some() == !plan.is_empty()
+        }
+        // Only a program with a time limit can run out of time, and nothing can't be half written.
+        Plot.begin([], 100)
+        let _ = encode(false)
+        let _ = encode(true)
+        let _ = crip.run_writing(std.sys.command("x"), "/out/empty", b"")?
+        let moves = [c.moves.clone() for c in Plot.calls()]
+        assert moves[0] == Moves { twist: ["half_exit_1", "half_killed"], left: 1 }
+        assert moves[1] == Moves { twist: ["half_exit_1", "half_killed", "half_timed_out"], left: 1 }
+        assert moves[2] == Moves {}
+        assert std.sys.Fs.read_text("/out/empty")? == ""
+    }
+}
+priv fn one_twist(name: str) -> Vec<Strike> { [Strike { at: 1, attack: .Twist, fault: name.clone() }] }
+
+test "a program that can't write its file says why and exits 1" {
+    provide { Plot.Live, std.sys.MemFs, Idle, Encoder } {
+        let none: Vec<Strike> = []
+        for plan in [none, one_twist("half_exit_1"), one_twist("half_killed")] {
+            Plot.begin(plan, 100)
+            assert encode(false) == "code(1) /out/movie: No such file or directory, then \"nothing\""
+        }
+    }
+}
+
+test "a crashed program starts no other, with or without a rival for programs" {
+    provide { Plot.Live, std.sys.MemFs, Idle, Encoder } {
+        std.sys.Fs.make_dir_all("/out")?
+        Plot.begin([Strike { at: 1, attack: .Crash }], 100)
+        let _ = Plot.order("A.a", Moves { drop: true })
+        assert encode(false) == "encoder: Permission denied, then \"nothing\""
+        assert Plot.calls()[1].down
+        Plot.restart()
+        assert encode(false) == "code(0), then \"new movie\""
+        // Started again, it can be attacked as before.
+        assert Plot.calls()[3].moves.left == 1
+    }
+}
+
+/// Someone who does nothing.
+priv layer Nobody: Meanwhile { fn act() {} }
+
+test "only a program that stopped halfway is reported so" {
+    provide { Plot.Live } {
+        let r = crip.assault("shared", .{ skip: ["twist"] }) {
+            provide { std.sys.MemFs, Idle, Nobody, crip.Plot.Shared } {
+                provide { Encoder } { let _ = make_movie("/movie", false) }
+                if crip.Plot.untouched() { .None } else { .Some("bad") }
+            }
+        }
+        assert r.render().contains("call 1  Process.writes(/movie)  <- meanwhile: someone else went first\n")
+    }
+}
+
+test "a file that another program wrote isn't flushed, and a long report shows where it was written" {
+    provide { Plot.Live } {
+        let r = crip.assault("movie", .{ skip: ["refuse", "lie", "twist", "crash"] }) {
+            provide { std.sim.SimDisk, std.sys.SimFs, Idle, Encoder } {
+                std.sys.Fs.make_dir_all("/out") ?? ()
+                provide { Tool.Fs } {
+                    let _ = encode(false)
+                    for _ in 0..20 { let _ = std.sys.Fs.exists("/out") ?? false }
+                }
+                crip.power_cut()
+                crip.Plot.truce()
+                if (std.sys.Fs.read_text("/out/movie") ?? "") == "new movie" { .None } else { .Some("the movie is gone") }
+            }
+        }
+        assert r.render().contains("  BROKEN: the movie is gone\n    call 1  Process.writes(/out/movie)\n")
+    }
+}
+
+test "a file that another program wrote isn't taken for a folder when it is removed" {
+    provide { Plot.Live, std.sim.SimDisk, std.sys.SimFs, Idle, Encoder } {
+        std.sys.Fs.make_dir_all("/out")?
+        crip.settle()
+        for (written, cuts) in [(true, 0u64), (false, 1)] {
+            provide { Tool.Fs } {
+                Plot.begin([], 100)
+                if written {
+                    let _ = std.sys.Process.run_status(encoder_to("/out/movie"))?
+                    std.sys.Fs.remove("/out/movie")?
+                } else {
+                    std.sys.Fs.make_dir_all("/out/job")?
+                    std.sys.Fs.remove("/out/job")?
+                }
+            }
+            crip.settle()
+            crip.power_cut()
+            let calls = Plot.calls()
+            assert calls[calls.len() - 1].moves.cuts.len() == cuts
+        }
+    }
+}
+
+test "the ways to stop halfway can be skipped by name in a scene that has no such program" {
+    provide { Plot.Live } {
+        crip.assault("look", .{ skip: ["Process.writes:half_killed", "Process.writes:half_timed_out"] }) {
+            provide { std.sys.MemFs, Tool.Fs } { let _ = std.sys.Fs.exists("/a") ?? false; .None }
+        }.assert_survived()
+    }
+}
+
+/// Says that every file can be run, for code that looks at the permissions itself.
+priv layer Runnable: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Stat { mode: 0o755, ..std.sys.Fs.stat(path)? }
+    }
+    ..
+}
+
+test "a program on MemFs is found on PATH, and a small layer gives it the permissions MemFs doesn't keep" {
+    provide { Plot.Live, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.write("/bin/encoder", b"")?
+        assert std.sys.which("encoder", .BinaryOnly) == .Some("/bin/encoder")
+        assert std.sys.Fs.stat("/bin/encoder")?.mode == 0
+        provide { Runnable, Tool.Fs } {
+            Plot.begin([], 100)
+            assert std.sys.Fs.stat("/bin/encoder")?.mode == 0o755
+        }
+    }
+}
+
+test "a fake's writes count as your program's when the rivals are in the same provide" {
+    provide { Plot.Live, std.sys.MemFs, Idle } {
+        std.sys.Fs.make_dir_all("/out")?
+        provide { Encoder } {
+            provide { Tool.Fs } {
+                Plot.begin([], 100)
+                let _ = std.sys.Process.run_status(encoder_to("/out/movie"))?
+                assert [c.op.clone() for c in Plot.calls()] == ["Process.writes(/out/movie)"]
+            }
+        }
+        provide { Encoder, Tool.Fs } {
+            Plot.begin([], 100)
+            let _ = std.sys.Process.run_status(encoder_to("/out/movie"))?
+            assert [c.op.clone() for c in Plot.calls()] == ["Process.writes(/out/movie)", "Fs.open(/out/movie)", "Fs.write_all(/out/movie)", "Fs.close(/out/movie)"]
+        }
+    }
+}

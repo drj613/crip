@@ -534,6 +534,61 @@ priv layer Quiet: std.sys.Process needs { std.sys.Process, crip.Plot } {
 
 The name given to `order` is yours too. Leave secrets and temporary paths out of it.
 
+Many programs fail halfway through the file they write. In the fake, write that file with `crip.run_writing`:
+
+```blood
+priv layer Encoder: std.sys.Process needs { std.sys.Process, std.sys.Fs, crip.Plot } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "encoder" { return std.sys.Process.run_status(cmd)? }
+        crip.run_writing(cmd, cmd.args[0], b"new movie")?
+    }
+    ..
+}
+
+crip.assault("movie", .{}) {
+    provide { std.sys.MemFs, Programs, Encoder } {
+        std.sys.Fs.write("/movie", b"old movie") ?? ()
+        let made = provide { Foe.Fs, Foe.Process } { make_movie("/movie") }
+        if crip.Plot.untouched() && !made { return .Some("the untouched run made no movie") }
+        crip.Plot.restart()
+        crip.Plot.truce()
+        let text = std.sys.Fs.read_text("/movie") ?? "nothing"
+        if text == "old movie" || text == "new movie" { .None } else { .Some("the movie is \"$text\"") }
+    }
+}.assert_survived()
+```
+
+Say `make_movie` has the encoder write straight over the old movie:
+
+```text
+crip: movie: 3 calls, 10 attacks, 3 broke it
+  BROKEN: the movie is "new "
+    call 1  Process.run_status(encoder)
+    call 2  Process.writes(/movie)  <- stopped halfway: half of the file was written, then it exited 1
+    call 3  restart
+    replay with only: "2:twist:half_exit_1"
+    also broken by: "2:twist:half_killed"  Process.writes(/movie)
+    also broken by: "2:crash:left0"  Process.writes(/movie)
+```
+
+- The program leaves the first half of the file, then exits 1 (`half_exit_1`) or is killed (`half_killed`). If the
+  command has a time limit, it can also run out of time there (`half_timed_out`). The last attack above is your own
+  program crashing at that moment.
+- Provide the rivals in a second `provide` inside, as here. In the same one, whatever the order, the fake's own
+  writes count as your program's and are attacked too.
+- `std.sys.which` finds a program on `MemFs` if there is a file by that name on the `PATH`. `MemFs` keeps no
+  permissions, so code that checks them itself finds nothing that can be run. Put a layer over it that says so,
+  for each look your code uses:
+
+```blood
+priv layer Runnable: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Stat { mode: 0o755, ..std.sys.Fs.stat(path)? }
+    }
+    ..
+}
+```
+
 ## Databases and HTTP
 
 Rivals for `sql.Db` and `http.Client` go on an empty function that names the service and its error.
