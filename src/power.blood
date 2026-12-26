@@ -35,7 +35,7 @@ pub fn power_cut() needs { Plot, std.sim.Disk } {
     // Write-order barriers make the first choice mean something else.
     let barriers = (try std.sim.Disk.run(.OrderedVolatile)) is .Ok(.Flag { yes }) && yes
     assert !barriers
-    let removed = took_away(Plot.past(["Fs."]))
+    let removed = took_away(Plot.past(["Fs.", WRITES]))
     let cut = Plot.cut()
     let was = tree()
     let flushed = dump()
@@ -175,7 +175,7 @@ priv fn others(cut: str, was: Tree, flushed: Map<str, Vec<u8>>, now: Tree, asked
 /// opened, wrote, read or copied to by the same name, or tried to, was a file.
 priv fn took_away(past: Vec<Call>) -> bool {
     let files: Vec<str> = []
-    for c in past { if ["Fs.open", "Fs.write", "Fs.read", "Fs.copy_file"].any({ op => c.op.starts_with(op) }) { for p in paths_in(c.op) { files.push(p.clone()) } } }
+    for c in past { if ["Fs.open", "Fs.write", "Fs.read", "Fs.copy_file", WRITES].any({ op => c.op.starts_with(op) }) { for p in paths_in(c.op) { files.push(p.clone()) } } }
     let taken = false
     for c in past {
         if restarts(c) { taken = false }

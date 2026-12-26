@@ -13,6 +13,7 @@ priv struct Known {
 priv const KNOWN: Vec<Known> = [
     .{ service: "Env", ops: "var", twists: "unset,empty" },
     .{ service: "Process", ops: "run_status", errors: "NotFound,Denied,EMFILE,EIO,TimedOut", twists: "exit_1,killed" },
+    .{ service: "Process", ops: "writes", twists: "half_exit_1,half_killed,half_timed_out" },
     .{ service: "Process", ops: "self_path", errors: "NotFound" },
     .{ service: "Process", ops: "kill", errors: "ESRCH,EPERM" },
     .{ service: "Fs", ops: "read_text", errors: "NotFound,Denied,EIO,Malformed" },
@@ -99,4 +100,30 @@ priv fn is_known(call: str, name: str, any: bool, twists: bool, calls: Vec<Call>
             else { parts[0] == k.service && (parts.len() == 1 || (parts.len() == 2 && names(k.ops).contains(parts[1]))) }
         fits && used
     })
+}
+
+/// Operations of those services that change nothing whatever they answer. `Fs.open` isn't one, as it can empty
+/// a file.
+priv const LOOKS: Vec<(str, str)> = [
+    ("Env", "var"),
+    ("Process", "self_path"),
+    ("Fs", "read,read_text,read_into,read_into_os,read_some,read_some_max,read_at,list,list_lossless,stat,stat_os,stat_follow_os,stat_fd"),
+    ("Fs", "size,exists,exists_os,read_link,resolve,mmap_ro_os,mmap_ro_fd,mmap_shm_ro_fd,close"),
+    ("Net", "local_addrs"),
+    ("Stdio", "is_tty"),
+    ("Clock", "now,wall,sleep,zone_offset"),
+    ("Random", "bytes"),
+    ("Dns", "resolve"),
+    ("Tty", "winsize"),
+    ("TlsRoots", "system_roots"),
+    ("Caps", "query"),
+    ("HostTelemetry", "sample"),
+    ("Log", "enabled"),
+]
+
+/// Whether `op` is known to change nothing. Only its name is there to tell by, so an operation of your own
+/// service counts too when service and operation are both called as in the list, such as `Clock.sleep`.
+priv fn looks(op: str) -> bool {
+    let parts = op.split("(")[0].split(".")
+    parts.len() == 2 && LOOKS.any({ l => l.0 == parts[0] && names(l.1).contains(parts[1]) })
 }

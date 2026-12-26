@@ -52,12 +52,20 @@ priv fn load_under(plan: Vec<Strike>) -> (str, Vec<str>) needs { Plot } {
     }
 }
 
+/// The errors of `Store.load`, sorted, as compilers differ in the order they give them in.
+priv const ALL_TROUBLE: Vec<str> = ["Missing", "Trouble.Busy", "Trouble.Denied", "Trouble.Many", "Trouble.Odd"]
+priv fn sorted(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    out.sort()
+    out
+}
+
 test "a rival passes calls through untouched when there is no plan" {
     provide { Plot.Live } {
         assert load_under([]) == ("body of /a", ["load"])
         let calls = Plot.calls()
         assert calls.len() == 1 && calls[0].op == "Store.load" && calls[0].hit is .None
-        assert calls[0].moves.refuse == ["Missing", "Trouble.Busy", "Trouble.Denied", "Trouble.Odd", "Trouble.Many"]
+        assert sorted(calls[0].moves.refuse) == ALL_TROUBLE
     }
 }
 
@@ -232,8 +240,10 @@ test "a name no call can report is pointed out" {
     provide { Plot.Live } {
         for r in [assault("a", .{ honest: ["Mising"] }) { twice() }, assault("b", .{ skip: ["Mising"] }) { twice() }] {
             assert !r.survived() && r.attacks == 0
-            assert r.render().contains("no call in the untouched run can report \"Mising\", which `honest` or `skip` lists. Its calls can report: Store.load (Missing Trouble.Busy Trouble.Denied Trouble.Odd Trouble.Many)\n")
             assert r.offered.len() == 1
+            assert r.render().contains("no call in the untouched run can report \"Mising\", which `honest` or `skip` lists. Its calls can report: ${r.offered[0]}\n")
+            assert r.offered[0].starts_with("Store.load (") && r.offered[0].ends_with(")")
+            assert sorted(r.offered[0].replace("Store.load (", "").replace(")", "").split(" ")) == ALL_TROUBLE
         }
         let quiet = assault("quiet", .{ skip: ["Mising"] }) { let _ = Plot.order("A.a", Moves { repeat: true }); .None }
         assert quiet.render().contains("None of its calls can report anything")
@@ -1220,4 +1230,154 @@ test "cuts can be skipped, and after an attack only losing everything is tried" 
             }
         }
     }
+}
+
+test "a scene can tell the untouched run apart, to check that its work was done" {
+    provide { Plot.Live } {
+        let quiet = assault("quiet", .{}) {
+            let _ = Plot.order("A.a", Moves { twist: ["x"] })
+            if Plot.untouched() { .Some("the untouched run did nothing") } else { .None }
+        }
+        assert quiet.problem is .Some(.BrokenAlready { .. })
+        assert quiet.render().contains("BROKEN WITHOUT ANY ATTACK: the untouched run did nothing")
+        provide { Tally.Live } {
+            assault("each run", .{}) {
+                let _ = Plot.order("A.a", Moves { twist: ["x"], repeat: true })
+                Tally.add("${Plot.plan()}: ${Plot.untouched()}")
+                .None
+            }.assert_survived()
+            assert Tally.seen() == ["no attack: true", "1:twist:x: false", "1:repeat: false", "no attack: true"]
+        }
+    }
+}
+
+/// Makes each of `ops`, open to a refusal, then restarts.
+priv fn made(ops: Vec<str>, broke: Option<str>) -> Report needs { Plot } {
+    assault("made", .{}) {
+        let hit = false
+        for op in ops { if Plot.order(op, Moves { refuse: ["EIO"] }) != .Pass { hit = true } }
+        Plot.restart()
+        if hit { broke.clone() } else { .None }
+    }
+}
+
+test "a report says when the scene restarts but its calls only look" {
+    provide { Plot.Live } {
+        let quiet = made(["Fs.stat(/bin/tool)", "Env.var(HOME)"], .None)
+        assert quiet.only_looked && quiet.survived()
+        assert quiet.headline() == "crip: made: 3 calls, 4 attacks, 0 broke it, ONLY LOOKED"
+        assert quiet.render() == "${quiet.headline()}\n  ONLY LOOKED: no call here can change anything, so a crash has no work to interrupt. If the scene was meant to change something, its set-up may have failed quietly.\n"
+        // One call that changes something, may change it, or isn't known, is enough.
+        for op in ["Fs.write(/a)", "Fs.open(/a)", "Fs.reads(/a)", "Store.load(/a)", "Bank.balance", "read"] {
+            let r = made(["Fs.stat(/a)", op.clone()], .None)
+            assert r.survived() && !r.only_looked && !r.render().contains("ONLY LOOKED")
+        }
+        // What broke is worth more than the hint.
+        let broke = made(["Fs.stat(/a)"], .Some("bad"))
+        assert broke.only_looked && !broke.render().contains("ONLY LOOKED")
+        // Without a restart there is no crash to say anything about.
+        let short = assault("short", .{}) { let _ = Plot.order("Env.var(HOME)", Moves { twist: ["unset"] }); .None }
+        assert !short.only_looked && short.headline() == "crip: short: 1 call, 1 attack, 0 broke it"
+    }
+}
+
+/// The lines about what broke rule `rule`: its replay, and the other attacks.
+priv fn replays(r: Report, rule: str) -> Vec<str> {
+    let lines = r.render().split("BROKEN: $rule\n")[1].split("  BROKEN")[0].split("\n")
+    [l.trim().clone() for l in lines if l.contains("replay with") || l.contains("also broken")]
+}
+
+/// Two calls that only look, then three that change something, then a restart. The rule breaks under the attacks
+/// in `bad`, and the answer is the plans that broke it, as they were tried, and the report's lines about them.
+priv fn broken_by(bad: Vec<str>) -> (Vec<str>, Vec<str>) needs { Plot } {
+    let r = assault("work", .{ depth: 2 }) {
+        for op in ["Fs.open(/in)", "Fs.read_at(/in)", "Fs.write(/out/1)", "Fs.write(/out/2)", "Fs.write(/out/3)"] {
+            let _ = Plot.order(op, Moves { refuse: ["EIO"], lie: ["EIO"], half: if op.starts_with("Fs.write") { "EIO" } else { "" } })
+        }
+        Plot.restart()
+        if bad.contains(Plot.plan()) { .Some("bad") } else { .None }
+    }
+    ([plan_text(f.plan) for f in r.findings], replays(r, "bad"))
+}
+
+test "of the crashes that broke a rule, the report shows one from the middle of the work" {
+    provide { Plot.Live } {
+        let cases: Vec<(Vec<str>, str)> = [
+            // Before anything was changed there is nothing better.
+            (["1:crash"], "1:crash"),
+            (["1:crash", "2:crash", "3:crash"], "1:crash"),
+            (["1:crash", "4:crash"], "4:crash"),
+            (["1:crash", "2:crash", "3:crash", "4:crash", "4:crash:half", "5:crash", "5:crash:half"], "5:crash"),
+            (["1:crash", "3:crash", "3:crash:half"], "3:crash:half"),
+            // A single refusal that was found first stays first, however many crashes follow.
+            (["1:refuse:EIO", "1:crash", "4:crash", "5:crash"], "1:refuse:EIO"),
+            (["1:crash", "3:refuse:EIO", "4:crash"], "4:crash"),
+        ]
+        for (bad, shown) in cases {
+            let (found, lines) = broken_by(bad)
+            // None is lost, and they stay in the order they were tried.
+            assert found == bad
+            assert lines[0] == "replay with only: \"$shown\"" && lines.len() == bad.len()
+            for b in bad { assert b == shown || lines.any({ l => l.starts_with("also broken by: \"$b\"") }) }
+        }
+    }
+}
+
+test "one attack is shown before two, even when it was tried later" {
+    provide { Plot.Live } {
+        let (found, lines) = broken_by(["1:refuse:EIO+2:refuse:EIO", "4:outage:EIO"])
+        assert found == ["1:refuse:EIO+2:refuse:EIO", "4:outage:EIO"]
+        assert lines == ["replay with only: \"4:outage:EIO\"", "also broken by: \"1:refuse:EIO+2:refuse:EIO\"  Fs.open(/in), Fs.read_at(/in)"]
+    }
+}
+
+/// A finding made by hand: calls that each write a file, attacked by `plan`.
+priv fn made_finding(writes: u64, plan: Vec<Strike>) -> Finding {
+    let calls: Vec<Call> = []
+    for i in 0..writes {
+        let hit: Option<Strike> = .None
+        for p in plan { if p.at == i + 1 { hit = .Some(p.clone()) } }
+        calls.push(Call { op: "Fs.write(/${i + 1})", moves: Moves {}, hit })
+    }
+    Finding { rule: "bad", plan: plan.clone(), calls }
+}
+priv fn made_report(findings: Vec<Finding>) -> Report {
+    Report { name: "made", calls: 1, attacks: findings.len(), findings: findings.clone(), problem: .None }
+}
+
+priv fn crash(at: u64) -> Strike { Strike { at, attack: .Crash } }
+/// A rule that each of `n` calls broke by crashing.
+priv fn crashes(n: u64) -> Report { made_report([made_finding(n, [crash(at)]) for at in 1..n + 1]) }
+
+test "a crash at a call that a finding made by hand doesn't have is still rendered" {
+    for at in [0u64, 3] {
+        let text = made_report([made_finding(1, [crash(at)])]).render()
+        assert text == "crip: made: 1 call, 1 attack, 1 broke it\n  BROKEN: bad\n    call 1  Fs.write(/1)\n    replay with only: \"$at:crash\"\n"
+    }
+}
+
+test "a crash is only swapped for one like it, and power cuts are shown last" {
+    let refuse = Strike { at: 9, attack: .Refuse, fault: "EIO" }
+    let cut = Strike { at: 9, attack: .Cut, fault: "lose" }
+    let cases: Vec<(Vec<Vec<Strike>>, Vec<str>)> = [
+        // Not for a crash that needs a second attack.
+        ([[crash(1)], [crash(4), refuse.clone()]], ["1:crash", "4:crash+9:refuse:EIO"]),
+        // Nor for one that needs a power cut.
+        ([[crash(1), refuse.clone()], [crash(4), cut.clone()]], ["1:crash+9:refuse:EIO", "4:crash+9:cut:lose"]),
+        // A power cut comes after two attacks without one.
+        ([[cut.clone()], [Strike { at: 2, attack: .Refuse, fault: "EIO" }, crash(4)]], ["2:refuse:EIO+4:crash", "9:cut:lose"]),
+    ]
+    for (plans, shown) in cases {
+        let lines = replays(made_report([made_finding(9, p) for p in plans]), "bad")
+        assert lines.len() == 2
+        assert lines[0] == "replay with only: \"${shown[0]}\""
+        assert lines[1].starts_with("also broken by: \"${shown[1]}\"")
+    }
+}
+
+test "the attack shown in full doesn't split the row of calls it came from" {
+    assert replays(crashes(12), "bad") == ["replay with only: \"7:crash\"", "also broken by: calls 1 to 12 in 11 ways, such as \"1:crash\"  Fs.write(/1)"]
+    // Eight others each have a line of their own.
+    let few = replays(crashes(9), "bad")
+    assert few[0] == "replay with only: \"6:crash\"" && few.len() == 9
 }

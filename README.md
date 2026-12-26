@@ -74,9 +74,9 @@ test "checkout never charges twice" {
 - Random names in a call's name drift too. Blood's own temporary files are shown without their numbers, as
   `/etc/.app.blood-tmp-*`. For names your program makes up, see [below](#names-your-program-makes-up).
 - Check that the scene did its work. If the set-up fails quietly, nothing is saved, no rule breaks, and
-  the test passes. A rule such as "the untouched run saved it", or a call count lower than you
-  expected, shows it. If a rule looks for a message, check that the untouched run has that message where
-  the rule looks.
+  the test passes. This rule catches it:
+  `if crip.Plot.untouched() && !saved { return .Some("the untouched run saved nothing") }`. If a rule looks for
+  a message, check that the untouched run has that message where the rule looks.
 - When your program gives up, end its part of the scene there too, as the real one would. A scene that goes
   on using it can break in ways that the program can't.
 - A rule that counts, such as "exactly 3 requests", breaks for correct code too: in an outage the
@@ -216,6 +216,9 @@ Writing a second file and renaming it over the first survives them all.
 - A program that loops for as long as every call fails traps after 100,000 calls. Skip `"crash"` for it.
 - Memory outlives the crash. Give your recovery fresh layers for anything that wouldn't.
 - With `depth: 2` and a second `restart()`, the recovery is crashed too.
+- `ONLY LOOKED` in the report's first line means that none of the scene's calls can change anything, so a crash or
+  a power cut has no work to interrupt. If the scene was meant to change something, its set-up may have failed
+  quietly. The test still passes.
 - `MemFs` keeps every write, as a disk does when only the program dies. To lose what wasn't flushed, cut
   the power.
 
@@ -379,7 +382,11 @@ Reports group attacks that broke the same rule, and in long runs show only the c
 Each finding's `calls` has them all. When many attacks broke a rule, those on calls in a row share a line, as in
 `calls 28 to 43 in 42 ways`, and only the first few lines are shown. With `depth: 2`, an attack that includes a
 shorter one already listed for the same rule is only counted. Power cuts come last. The report's `findings` has
-every one.
+every one, in the order they were tried.
+
+The attack shown in full is the first one tried, and one attack comes before two. If that is a crash, the report
+shows the middle one of the calls where a crash broke the rule, leaving out those before the work had changed
+anything. Dying that early breaks many rules, but explains little.
 
 Once an attack breaks a rule, crip tries nothing after it: no second attack, and no power cut. The
 report then says `NOT TRIED`. So a small rule that breaks often can hide a worse one. Fix it, or check
@@ -526,6 +533,62 @@ priv layer Quiet: std.sys.Process needs { std.sys.Process, crip.Plot } {
 ```
 
 The name given to `order` is yours too. Leave secrets and temporary paths out of it.
+
+Many programs fail halfway through the file they write. In the fake, write that file with `crip.run_writing`:
+
+```blood
+priv layer Encoder: std.sys.Process needs { std.sys.Process, std.sys.Fs, crip.Plot } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "encoder" { return std.sys.Process.run_status(cmd)? }
+        crip.run_writing(cmd, cmd.args[0], b"new movie")?
+    }
+    ..
+}
+
+crip.assault("movie", .{}) {
+    provide { std.sys.MemFs, Programs, Encoder } {
+        std.sys.Fs.write("/movie", b"old movie") ?? ()
+        let made = provide { Foe.Fs, Foe.Process } { make_movie("/movie") }
+        if crip.Plot.untouched() && !made { return .Some("the untouched run made no movie") }
+        crip.Plot.restart()
+        crip.Plot.truce()
+        let text = std.sys.Fs.read_text("/movie") ?? "nothing"
+        if text == "old movie" || text == "new movie" { .None } else { .Some("the movie is \"$text\"") }
+    }
+}.assert_survived()
+```
+
+Say `make_movie` has the encoder write straight over the old movie:
+
+```text
+crip: movie: 3 calls, 10 attacks, 3 broke it
+  BROKEN: the movie is "new "
+    call 1  Process.run_status(encoder)
+    call 2  Process.writes(/movie)  <- stopped halfway: half of the file was written, then it exited 1
+    call 3  restart
+    replay with only: "2:twist:half_exit_1"
+    also broken by: "2:twist:half_killed"  Process.writes(/movie)
+    also broken by: "2:crash:left0"  Process.writes(/movie)
+```
+
+- The program leaves the first half of the file, then exits 1 (`half_exit_1`) or is killed (`half_killed`). If the
+  command has a time limit, it can also run out of time there (`half_timed_out`). The last attack above is your own
+  program crashing at that moment.
+- Provide the rivals in a second `provide` inside, as here. In the same one, whatever the order, the fake's own
+  writes count as your program's and are attacked too. A crash halfway then leaves no part of the file, though the
+  report says so.
+- `std.sys.which` finds a program on `MemFs` if there is a file by that name on the `PATH`. `MemFs` keeps no
+  permissions, so code that checks them itself finds nothing that can be run. Put a layer over it that says so,
+  for each look your code uses:
+
+```blood
+priv layer Runnable: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Stat { mode: 0o755, ..std.sys.Fs.stat(path)? }
+    }
+    ..
+}
+```
 
 ## Databases and HTTP
 

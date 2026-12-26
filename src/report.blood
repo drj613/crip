@@ -19,43 +19,51 @@ impl std.Show for Report {
 pub fn Report.headline(r: Report) -> str {
     let out = "crip: ${r.name}: ${count(r.calls, "call")}, ${count(r.attacks, "attack")}, ${r.findings.len()} broke it"
     if r.problem is .Some(p) { out.push(", ${problem_text(r, p).split(":")[0]}") }
+    if only_looked(r) { out.push(", ONLY LOOKED") }
     out
 }
+
+/// Whether to say that a crash or a power cut had nothing to put at risk. A report with something worse to say
+/// says that.
+priv fn only_looked(r: Report) -> bool { r.only_looked && r.survived() }
 
 /// The report as text: what broke, which attack did it, the calls around it, and how to replay it.
 /// Attacks that broke the same rule are listed together, with the calls of the first. When there are many,
 /// those on neighbouring calls share a line. A longer attack that includes a shorter one listed for the same
 /// rule is only counted, and so are those after the first few. Power cuts come last, as one missing flush can
 /// break every rule. `findings` has them all, in the order they were tried.
+///
+/// Of the attacks that broke a rule, the first tried of those with the fewest strikes is shown in full. When
+/// that is a crash, and other calls broke the rule by crashing too, the middle one of those is shown instead,
+/// leaving out crashes before the work had changed anything. Dying that early explains little.
 pub fn Report.render(r: Report) -> str {
     let out = "${r.headline()}\n"
     if r.problem is .Some(p) { out.push("  ${problem_text(r, p)}\n") }
+    if only_looked(r) { out.push("  ONLY LOOKED: no call here can change anything, so a crash has no work to interrupt. If the scene was meant to change something, its set-up may have failed quietly.\n") }
     let marks: Vec<Vec<str>> = [marks_of(f) for f in r.findings]
     let order = [i for i in 0..r.findings.len() if !has_cut(r.findings[i])]
     for i in 0..r.findings.len() { if has_cut(r.findings[i]) { order.push(i) } }
     let seen: Vec<str> = []
-    for n in 0..order.len() {
-        let i = order[n]
-        let f = r.findings[i]
-        if seen.contains(f.rule) { continue }
-        seen.push(f.rule.clone())
+    for i in order {
+        let rule = r.findings[i].rule.clone()
+        if seen.contains(rule) { continue }
+        // The attacks that broke this rule and include no shorter one that did.
+        let own: Vec<u64> = []
+        let longer: u64 = 0
+        for j in shortest_first(r.findings, [j for j in order if r.findings[j].rule == rule]) {
+            if own.any({ k => marks[k].len() < marks[j].len() && marks[k].all({ m => marks[j].contains(m) }) }) {
+                longer += 1
+            } else {
+                own.push(j)
+            }
+        }
+        seen.push(rule)
+        let best = own[most_telling(r.findings, own)]
+        let f = r.findings[best]
         out.push("  BROKEN: ${f.rule}\n")
         push_calls(mut out, f.calls)
         out.push("    replay with only: \"${plan_text(f.plan)}\"\n")
-        // The attacks that broke this rule and include no shorter one that did.
-        let own: Vec<u64> = [i]
-        let longer: u64 = 0
-        for m in n + 1..order.len() {
-            let j = order[m]
-            let same = r.findings[j]
-            if same.rule != f.rule { continue }
-            if own.any({ k => marks[k].len() < marks[j].len() && marks[k].all({ m => marks[j].contains(m) }) }) {
-                longer += 1
-                continue
-            }
-            own.push(j)
-        }
-        push_others(mut out, r.findings, own[1..].to_vec())
+        push_others(mut out, r.findings, own, best)
         if longer > 0 { out.push("    and ${count(longer, "longer attack")} that include${if longer == 1 { "s" } else { "" }} one of these\n") }
     }
     if r.unextended > 0 {
@@ -64,24 +72,67 @@ pub fn Report.render(r: Report) -> str {
     out
 }
 
+/// `some`, positions in `all`, with fewer strikes before more, and any power cut after all without one.
+priv fn shortest_first(all: Vec<Finding>, some: Vec<u64>) -> Vec<u64> {
+    let longest: u64 = 0
+    for i in some { longest = std.num.max(longest, all[i].plan.len()) }
+    let out: Vec<u64> = []
+    for cut in [false, true] {
+        for n in 0..longest + 1 {
+            for i in some { if has_cut(all[i]) == cut && all[i].plan.len() == n { out.push(i) } }
+        }
+    }
+    out
+}
+
+/// Which entry of `own`, the attacks that broke one rule, explains it best, as [[Report.render]] says.
+priv fn most_telling(all: Vec<Finding>, own: Vec<u64>) -> u64 {
+    let first = all[own[0]]
+    if !starts_with_crash(first) { return 0 }
+    // The first of these on each call.
+    let after_work: Vec<u64> = []
+    let at: u64 = 0
+    for n in 0..own.len() {
+        let f = all[own[n]]
+        let alike = starts_with_crash(f) && f.plan.len() == first.plan.len() && has_cut(f) == has_cut(first)
+        if alike && f.plan[0].at != at && had_begun(f) { after_work.push(n); at = f.plan[0].at }
+    }
+    if after_work.is_empty() { 0 } else { after_work[after_work.len() / 2] }
+}
+priv fn starts_with_crash(f: Finding) -> bool { !f.plan.is_empty() && f.plan[0].attack is .Crash }
+
+/// Whether the program may have changed something before the crash that `f` starts with. A file that was only
+/// opened says nothing yet, as the report doesn't know what for.
+priv fn had_begun(f: Finding) -> bool {
+    if is_part(f.plan[0].fault) { return true }
+    // A finding made by hand can name a call that isn't there.
+    for i in 0..f.calls.len() {
+        let c = f.calls[i]
+        if i + 1 < f.plan[0].at && !restarts(c) && !looks(c.op) && !c.op.starts_with("Fs.open") { return true }
+    }
+    false
+}
+
 /// The lines for a rule's attacks after the first.
 priv const ALSO_SHOWN: u64 = 8
 
 priv fn has_cut(f: Finding) -> bool { f.plan.any({ s => s.attack is .Cut }) }
 
-/// Lists `own`, the positions in `all` of the attacks that broke a rule after the first one that did.
-priv fn push_others(mut out: str, all: Vec<Finding>, own: Vec<u64>) {
+/// Lists `own`, the positions in `all` of the attacks that broke a rule, without `best`, which was shown in full.
+/// `best` still joins the calls on either side of it into one row.
+priv fn push_others(mut out: str, all: Vec<Finding>, own: Vec<u64>, best: u64) {
+    let rest = [j for j in own if j != best]
     let shown: u64 = 0
     let lines: u64 = 0
     let done: Vec<u64> = []
-    for i in own {
+    for i in rest {
         if done.contains(i) { continue }
         if lines == ALSO_SHOWN { break }
         lines += 1
         let f = all[i]
         let hits = std.text.join([c.op.clone() for c in f.calls if c.hit.is_some()], ", ")
         let example = "\"${plan_text(f.plan)}\"  $hits"
-        let near: Vec<u64> = if own.len() > ALSO_SHOWN { neighbours(all, own, i) } else { [] }
+        let near: Vec<u64> = if rest.len() > ALSO_SHOWN { [j for j in neighbours(all, own, i) if j != best] } else { [] }
         if near.len() < 3 { near = [i] }
         shown += near.len()
         for j in near { done.push(j) }
@@ -92,7 +143,7 @@ priv fn push_others(mut out: str, all: Vec<Finding>, own: Vec<u64>) {
         let calls = if first == last { "call $first" } else { "calls $first to $last" }
         out.push("    also broken by: $calls in ${near.len()} ways, such as $example\n")
     }
-    if shown < own.len() { out.push("    and ${own.len() - shown} more, all in the report's `findings`\n") }
+    if shown < rest.len() { out.push("    and ${rest.len() - shown} more, all in the report's `findings`\n") }
 }
 
 /// The single attacks in `own` on the same call as attack `i`, or on a call in one row with it. A power cut
@@ -178,11 +229,12 @@ priv fn lost_at(calls: Vec<Call>) -> Vec<u64> {
     out
 }
 priv const LOST_CALLS: u64 = 3
-priv const CHANGES: Vec<str> = ["Fs.open", "Fs.write", "Fs.append", "Fs.create", "Fs.copy", "Fs.rename", "Fs.exchange", "Fs.remove", "Fs.truncate", "Fs.link", "Fs.symlink"]
+priv const CHANGES: Vec<str> = ["Fs.open", "Fs.write", "Fs.append", "Fs.create", "Fs.copy", "Fs.rename", "Fs.exchange", "Fs.remove", "Fs.truncate", "Fs.link", "Fs.symlink", WRITES]
 
 priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
 
 priv fn strike_text(s: Strike, op: str, moves: Moves) -> str {
+    if op.starts_with(WRITES) && !s.fault.is_empty() { return halfway_text(s) }
     match s.attack {
         // The request ran and was answered. Only this read of the answer's body didn't.
         .Refuse => if op == "Client.read_body" { "broke off: the rest of the reply never came, reported ${s.fault}" } else { "refused: never ran, reported ${s.fault}" },

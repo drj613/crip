@@ -56,8 +56,9 @@ pub struct Moves {
     pub repeat: bool = false,
     /// The error in `lie` that leaves the call half done, if one does, so that a crash can too.
     pub half: str = "",
-    /// How many states a crash partway through can leave behind, for a call that takes many things away one
-    /// by one: `crash:left0`, `crash:left1` and so on. Each arrives as a `Lie`, numbered on from those in `lie`.
+    /// How many states a crash partway through can leave behind, for a call that does its work bit by bit, such
+    /// as taking many things away: `crash:left0`, `crash:left1` and so on. Each arrives as a `Lie`, numbered on
+    /// from those in `lie`.
     pub left: u64 = 0,
     /// Whether the call answers nothing and has no errors, so that a crash can leave it out.
     pub drop: bool = false,
@@ -144,6 +145,8 @@ priv struct PlotState {
     priv memory: Map<str, str>,
 }
 
+priv const NO_ATTACK: str = "no attack"
+
 /// Decides each call's fate and records it. Provide `crip.Plot.Live` around every assault.
 pub shareable service Plot {
     /// Starts a run that will follow `plan`, forgetting the last one.
@@ -180,6 +183,10 @@ pub shareable service Plot {
     /// The attack under way, as `Options.only` takes it, or `no attack`. A trap ends the whole
     /// test, so `dbg(crip.Plot.plan())` as a scene's first line shows which attack caused it.
     fn plan() -> str
+    /// Whether this is the run with no attack, in which the work has to succeed. A set-up that fails quietly breaks
+    /// no other rule, so say what the untouched run did: `if crip.Plot.untouched() && !saved { return .Some("the
+    /// untouched run saved nothing") }`.
+    fn untouched() -> bool { Plot.plan() == NO_ATTACK }
     /// Keeps `value` under `key` until the next run begins, or forgets it when `value` is empty. For what a
     /// rival has to know about earlier calls, such as which file a descriptor belongs to.
     fn remember(_key: str, _value: str) {}
@@ -273,7 +280,7 @@ pub layer Plot.Live: Plot {
         }
     }
     fn plan() -> str {
-        state.with_mutex { s => if s.plan.is_empty() { "no attack" } else { plan_text(s.plan) } }
+        state.with_mutex { s => if s.plan.is_empty() { NO_ATTACK.clone() } else { plan_text(s.plan) } }
     }
     fn remember(key: str, value: str) {
         state.with_mutex { s => if value.is_empty() { let _ = s.memory.remove(key) } else { let _ = s.memory.insert(key.clone(), value.clone()) } }

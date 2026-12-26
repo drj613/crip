@@ -75,6 +75,10 @@ pub struct Report {
     /// With [[Problem]] `NoSuchFault`, each operation the untouched run called and the names it can report, as in
     /// `Fs.rename (Denied EIO)`.
     pub offered: Vec<str> = [],
+    /// Whether the untouched run had a restart or a power cut, and calls that only look, such as `Fs.exists`, but
+    /// none that could change anything. A crash then has nothing to leave half done: the set-up may have failed
+    /// quietly, or left the work nothing to do. It breaks no rule, so `assert_survived` passes.
+    pub only_looked: bool = false,
 }
 
 /// Attacks every call `scene` makes, one run at a time. The scene sets up a fresh world, does the
@@ -214,6 +218,7 @@ pub fn Siege.learn(mut s: Siege, options: Options, plan: Vec<Strike>, broke: Opt
             s.report.problem = .Some(.NoCalls)
             return
         }
+        s.report.only_looked = calls.any({ c => restarts(c) }) && calls.all({ c => restarts(c) || looks(c.op) })
         if !s.replaying && for c in calls { if c.op.contains(options.target) { break false } } else { true } {
             s.report.problem = .Some(.NoTarget { text: options.target.clone() })
             return
