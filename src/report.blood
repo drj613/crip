@@ -63,7 +63,7 @@ pub fn Report.render(r: Report) -> str {
         out.push("  BROKEN: ${f.rule}\n")
         push_calls(mut out, f.calls)
         out.push("    replay with only: \"${plan_text(f.plan)}\"\n")
-        push_others(mut out, r.findings, [j for j in own if j != best])
+        push_others(mut out, r.findings, own, best)
         if longer > 0 { out.push("    and ${count(longer, "longer attack")} that include${if longer == 1 { "s" } else { "" }} one of these\n") }
     }
     if r.unextended > 0 {
@@ -104,7 +104,13 @@ priv fn starts_with_crash(f: Finding) -> bool { !f.plan.is_empty() && f.plan[0].
 /// Whether the program may have changed something before the crash that `f` starts with. A file that was only
 /// opened says nothing yet, as the report doesn't know what for.
 priv fn had_begun(f: Finding) -> bool {
-    is_part(f.plan[0].fault) || f.calls[0..f.plan[0].at - 1].to_vec().any({ c => !restarts(c) && !looks(c.op) && !c.op.starts_with("Fs.open") })
+    if is_part(f.plan[0].fault) { return true }
+    // A finding made by hand can name a call that isn't there.
+    for i in 0..f.calls.len() {
+        let c = f.calls[i]
+        if i + 1 < f.plan[0].at && !restarts(c) && !looks(c.op) && !c.op.starts_with("Fs.open") { return true }
+    }
+    false
 }
 
 /// The lines for a rule's attacks after the first.
@@ -112,19 +118,21 @@ priv const ALSO_SHOWN: u64 = 8
 
 priv fn has_cut(f: Finding) -> bool { f.plan.any({ s => s.attack is .Cut }) }
 
-/// Lists `own`, the positions in `all` of the attacks that broke a rule after the first one that did.
-priv fn push_others(mut out: str, all: Vec<Finding>, own: Vec<u64>) {
+/// Lists `own`, the positions in `all` of the attacks that broke a rule, without `best`, which was shown in full.
+/// `best` still joins the calls on either side of it into one row.
+priv fn push_others(mut out: str, all: Vec<Finding>, own: Vec<u64>, best: u64) {
+    let rest = [j for j in own if j != best]
     let shown: u64 = 0
     let lines: u64 = 0
     let done: Vec<u64> = []
-    for i in own {
+    for i in rest {
         if done.contains(i) { continue }
         if lines == ALSO_SHOWN { break }
         lines += 1
         let f = all[i]
         let hits = std.text.join([c.op.clone() for c in f.calls if c.hit.is_some()], ", ")
         let example = "\"${plan_text(f.plan)}\"  $hits"
-        let near: Vec<u64> = if own.len() > ALSO_SHOWN { neighbours(all, own, i) } else { [] }
+        let near: Vec<u64> = if rest.len() > ALSO_SHOWN { [j for j in neighbours(all, own, i) if j != best] } else { [] }
         if near.len() < 3 { near = [i] }
         shown += near.len()
         for j in near { done.push(j) }
@@ -135,7 +143,7 @@ priv fn push_others(mut out: str, all: Vec<Finding>, own: Vec<u64>) {
         let calls = if first == last { "call $first" } else { "calls $first to $last" }
         out.push("    also broken by: $calls in ${near.len()} ways, such as $example\n")
     }
-    if shown < own.len() { out.push("    and ${own.len() - shown} more, all in the report's `findings`\n") }
+    if shown < rest.len() { out.push("    and ${rest.len() - shown} more, all in the report's `findings`\n") }
 }
 
 /// The single attacks in `own` on the same call as attack `i`, or on a call in one row with it. A power cut

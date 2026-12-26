@@ -1330,3 +1330,54 @@ test "one attack is shown before two, even when it was tried later" {
         assert lines == ["replay with only: \"4:outage:EIO\"", "also broken by: \"1:refuse:EIO+2:refuse:EIO\"  Fs.open(/in), Fs.read_at(/in)"]
     }
 }
+
+/// A finding made by hand: calls that each write a file, attacked by `plan`.
+priv fn made_finding(writes: u64, plan: Vec<Strike>) -> Finding {
+    let calls: Vec<Call> = []
+    for i in 0..writes {
+        let hit: Option<Strike> = .None
+        for p in plan { if p.at == i + 1 { hit = .Some(p.clone()) } }
+        calls.push(Call { op: "Fs.write(/${i + 1})", moves: Moves {}, hit })
+    }
+    Finding { rule: "bad", plan: plan.clone(), calls }
+}
+priv fn made_report(findings: Vec<Finding>) -> Report {
+    Report { name: "made", calls: 1, attacks: findings.len(), findings: findings.clone(), problem: .None }
+}
+
+priv fn crash(at: u64) -> Strike { Strike { at, attack: .Crash } }
+/// A rule that each of `n` calls broke by crashing.
+priv fn crashes(n: u64) -> Report { made_report([made_finding(n, [crash(at)]) for at in 1..n + 1]) }
+
+test "a crash at a call that a finding made by hand doesn't have is still rendered" {
+    for at in [0u64, 3] {
+        let text = made_report([made_finding(1, [crash(at)])]).render()
+        assert text == "crip: made: 1 call, 1 attack, 1 broke it\n  BROKEN: bad\n    call 1  Fs.write(/1)\n    replay with only: \"$at:crash\"\n"
+    }
+}
+
+test "a crash is only swapped for one like it, and power cuts are shown last" {
+    let refuse = Strike { at: 9, attack: .Refuse, fault: "EIO" }
+    let cut = Strike { at: 9, attack: .Cut, fault: "lose" }
+    let cases: Vec<(Vec<Vec<Strike>>, Vec<str>)> = [
+        // Not for a crash that needs a second attack.
+        ([[crash(1)], [crash(4), refuse.clone()]], ["1:crash", "4:crash+9:refuse:EIO"]),
+        // Nor for one that needs a power cut.
+        ([[crash(1), refuse.clone()], [crash(4), cut.clone()]], ["1:crash+9:refuse:EIO", "4:crash+9:cut:lose"]),
+        // A power cut comes after two attacks without one.
+        ([[cut.clone()], [Strike { at: 2, attack: .Refuse, fault: "EIO" }, crash(4)]], ["2:refuse:EIO+4:crash", "9:cut:lose"]),
+    ]
+    for (plans, shown) in cases {
+        let lines = replays(made_report([made_finding(9, p) for p in plans]), "bad")
+        assert lines.len() == 2
+        assert lines[0] == "replay with only: \"${shown[0]}\""
+        assert lines[1].starts_with("also broken by: \"${shown[1]}\"")
+    }
+}
+
+test "the attack shown in full doesn't split the row of calls it came from" {
+    assert replays(crashes(12), "bad") == ["replay with only: \"7:crash\"", "also broken by: calls 1 to 12 in 11 ways, such as \"1:crash\"  Fs.write(/1)"]
+    // Eight others each have a line of their own.
+    let few = replays(crashes(9), "bad")
+    assert few[0] == "replay with only: \"6:crash\"" && few.len() == 9
+}
