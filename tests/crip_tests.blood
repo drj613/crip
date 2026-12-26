@@ -1266,7 +1266,7 @@ test "a report says when the scene restarts but its calls only look" {
         let quiet = made(["Fs.stat(/bin/tool)", "Env.var(HOME)"], .None)
         assert quiet.only_looked && quiet.survived()
         assert quiet.headline() == "crip: made: 3 calls, 4 attacks, 0 broke it, ONLY LOOKED"
-        assert quiet.render() == "${quiet.headline()}\n  ONLY LOOKED: the scene has a restart, but none of its calls changes anything, so a crash can't leave work half done. Did the set-up fail quietly, or leave the work nothing to do?\n"
+        assert quiet.render() == "${quiet.headline()}\n  ONLY LOOKED: no call here can change anything, so a crash has no work to interrupt. If the scene was meant to change something, its set-up may have failed quietly.\n"
         // One call that changes something, may change it, or isn't known, is enough.
         for op in ["Fs.write(/a)", "Fs.open(/a)", "Fs.reads(/a)", "Store.load(/a)", "Bank.balance", "read"] {
             let r = made(["Fs.stat(/a)", op.clone()], .None)

@@ -121,7 +121,8 @@ priv const LOOKS: Vec<(str, str)> = [
     ("Log", "enabled"),
 ]
 
-/// Whether `op` is known to change nothing. Your own services' operations never are.
+/// Whether `op` is known to change nothing. Only its name is there to tell by, so an operation of your own
+/// service counts too when service and operation are both called as in the list, such as `Clock.sleep`.
 priv fn looks(op: str) -> bool {
     let parts = op.split("(")[0].split(".")
     parts.len() == 2 && LOOKS.any({ l => l.0 == parts[0] && names(l.1).contains(parts[1]) })

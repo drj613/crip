@@ -23,7 +23,7 @@ pub fn Report.headline(r: Report) -> str {
     out
 }
 
-/// Whether to say that the scene's restart had nothing to put at risk. A report with something worse to say
+/// Whether to say that a crash or a power cut had nothing to put at risk. A report with something worse to say
 /// says that.
 priv fn only_looked(r: Report) -> bool { r.only_looked && r.survived() }
 
@@ -39,7 +39,7 @@ priv fn only_looked(r: Report) -> bool { r.only_looked && r.survived() }
 pub fn Report.render(r: Report) -> str {
     let out = "${r.headline()}\n"
     if r.problem is .Some(p) { out.push("  ${problem_text(r, p)}\n") }
-    if only_looked(r) { out.push("  ONLY LOOKED: the scene has a restart, but none of its calls changes anything, so a crash can't leave work half done. Did the set-up fail quietly, or leave the work nothing to do?\n") }
+    if only_looked(r) { out.push("  ONLY LOOKED: no call here can change anything, so a crash has no work to interrupt. If the scene was meant to change something, its set-up may have failed quietly.\n") }
     let marks: Vec<Vec<str>> = [marks_of(f) for f in r.findings]
     let order = [i for i in 0..r.findings.len() if !has_cut(r.findings[i])]
     for i in 0..r.findings.len() { if has_cut(r.findings[i]) { order.push(i) } }

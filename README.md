@@ -216,9 +216,9 @@ Writing a second file and renaming it over the first survives them all.
 - A program that loops for as long as every call fails traps after 100,000 calls. Skip `"crash"` for it.
 - Memory outlives the crash. Give your recovery fresh layers for anything that wouldn't.
 - With `depth: 2` and a second `restart()`, the recovery is crashed too.
-- `ONLY LOOKED` in the report's first line means that the scene restarts, but none of its calls changes anything,
-  so no crash can leave work half done. The set-up may have failed quietly, or left the work nothing to do. The test
-  still passes.
+- `ONLY LOOKED` in the report's first line means that none of the scene's calls can change anything, so a crash or
+  a power cut has no work to interrupt. If the scene was meant to change something, its set-up may have failed
+  quietly. The test still passes.
 - `MemFs` keeps every write, as a disk does when only the program dies. To lose what wasn't flushed, cut
   the power.
 
