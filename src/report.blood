@@ -19,8 +19,13 @@ impl std.Show for Report {
 pub fn Report.headline(r: Report) -> str {
     let out = "crip: ${r.name}: ${count(r.calls, "call")}, ${count(r.attacks, "attack")}, ${r.findings.len()} broke it"
     if r.problem is .Some(p) { out.push(", ${problem_text(r, p).split(":")[0]}") }
+    if only_looked(r) { out.push(", ONLY LOOKED") }
     out
 }
+
+/// Whether to say that the scene's restart had nothing to put at risk. A report with something worse to say
+/// says that.
+priv fn only_looked(r: Report) -> bool { r.only_looked && r.survived() }
 
 /// The report as text: what broke, which attack did it, the calls around it, and how to replay it.
 /// Attacks that broke the same rule are listed together, with the calls of the first. When there are many,
@@ -30,6 +35,7 @@ pub fn Report.headline(r: Report) -> str {
 pub fn Report.render(r: Report) -> str {
     let out = "${r.headline()}\n"
     if r.problem is .Some(p) { out.push("  ${problem_text(r, p)}\n") }
+    if only_looked(r) { out.push("  ONLY LOOKED: the scene has a restart, but none of its calls changes anything, so a crash can't leave work half done. Did the set-up fail quietly, or leave the work nothing to do?\n") }
     let marks: Vec<Vec<str>> = [marks_of(f) for f in r.findings]
     let order = [i for i in 0..r.findings.len() if !has_cut(r.findings[i])]
     for i in 0..r.findings.len() { if has_cut(r.findings[i]) { order.push(i) } }

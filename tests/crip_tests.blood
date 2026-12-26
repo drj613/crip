@@ -1221,3 +1221,52 @@ test "cuts can be skipped, and after an attack only losing everything is tried" 
         }
     }
 }
+
+test "a scene can tell the untouched run apart, to check that its work was done" {
+    provide { Plot.Live } {
+        let quiet = assault("quiet", .{}) {
+            let _ = Plot.order("A.a", Moves { twist: ["x"] })
+            if Plot.untouched() { .Some("the untouched run did nothing") } else { .None }
+        }
+        assert quiet.problem is .Some(.BrokenAlready { .. })
+        assert quiet.render().contains("BROKEN WITHOUT ANY ATTACK: the untouched run did nothing")
+        provide { Tally.Live } {
+            assault("each run", .{}) {
+                let _ = Plot.order("A.a", Moves { twist: ["x"], repeat: true })
+                Tally.add("${Plot.plan()}: ${Plot.untouched()}")
+                .None
+            }.assert_survived()
+            assert Tally.seen() == ["no attack: true", "1:twist:x: false", "1:repeat: false", "no attack: true"]
+        }
+    }
+}
+
+/// Makes each of `ops`, open to a refusal, then restarts.
+priv fn made(ops: Vec<str>, broke: Option<str>) -> Report needs { Plot } {
+    assault("made", .{}) {
+        let hit = false
+        for op in ops { if Plot.order(op, Moves { refuse: ["EIO"] }) != .Pass { hit = true } }
+        Plot.restart()
+        if hit { broke.clone() } else { .None }
+    }
+}
+
+test "a report says when the scene restarts but its calls only look" {
+    provide { Plot.Live } {
+        let quiet = made(["Fs.stat(/bin/tool)", "Env.var(HOME)"], .None)
+        assert quiet.only_looked && quiet.survived()
+        assert quiet.headline() == "crip: made: 3 calls, 4 attacks, 0 broke it, ONLY LOOKED"
+        assert quiet.render() == "${quiet.headline()}\n  ONLY LOOKED: the scene has a restart, but none of its calls changes anything, so a crash can't leave work half done. Did the set-up fail quietly, or leave the work nothing to do?\n"
+        // One call that changes something, may change it, or isn't known, is enough.
+        for op in ["Fs.write(/a)", "Fs.open(/a)", "Fs.reads(/a)", "Store.load(/a)", "Bank.balance", "read"] {
+            let r = made(["Fs.stat(/a)", op.clone()], .None)
+            assert r.survived() && !r.only_looked && !r.render().contains("ONLY LOOKED")
+        }
+        // What broke is worth more than the hint.
+        let broke = made(["Fs.stat(/a)"], .Some("bad"))
+        assert broke.only_looked && !broke.render().contains("ONLY LOOKED")
+        // Without a restart there is no crash to say anything about.
+        let short = assault("short", .{}) { let _ = Plot.order("Env.var(HOME)", Moves { twist: ["unset"] }); .None }
+        assert !short.only_looked && short.headline() == "crip: short: 1 call, 1 attack, 0 broke it"
+    }
+}

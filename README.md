@@ -74,9 +74,9 @@ test "checkout never charges twice" {
 - Random names in a call's name drift too. Blood's own temporary files are shown without their numbers, as
   `/etc/.app.blood-tmp-*`. For names your program makes up, see [below](#names-your-program-makes-up).
 - Check that the scene did its work. If the set-up fails quietly, nothing is saved, no rule breaks, and
-  the test passes. A rule such as "the untouched run saved it", or a call count lower than you
-  expected, shows it. If a rule looks for a message, check that the untouched run has that message where
-  the rule looks.
+  the test passes. This rule catches it:
+  `if crip.Plot.untouched() && !saved { return .Some("the untouched run saved nothing") }`. If a rule looks for
+  a message, check that the untouched run has that message where the rule looks.
 - When your program gives up, end its part of the scene there too, as the real one would. A scene that goes
   on using it can break in ways that the program can't.
 - A rule that counts, such as "exactly 3 requests", breaks for correct code too: in an outage the
@@ -216,6 +216,9 @@ Writing a second file and renaming it over the first survives them all.
 - A program that loops for as long as every call fails traps after 100,000 calls. Skip `"crash"` for it.
 - Memory outlives the crash. Give your recovery fresh layers for anything that wouldn't.
 - With `depth: 2` and a second `restart()`, the recovery is crashed too.
+- `ONLY LOOKED` in the report's first line means that the scene restarts, but none of its calls changes anything,
+  so no crash can leave work half done. The set-up may have failed quietly, or left the work nothing to do. The test
+  still passes.
 - `MemFs` keeps every write, as a disk does when only the program dies. To lose what wasn't flushed, cut
   the power.
 
