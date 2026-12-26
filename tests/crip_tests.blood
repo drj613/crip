@@ -52,12 +52,20 @@ priv fn load_under(plan: Vec<Strike>) -> (str, Vec<str>) needs { Plot } {
     }
 }
 
+/// The errors of `Store.load`, sorted, as compilers differ in the order they give them in.
+priv const ALL_TROUBLE: Vec<str> = ["Missing", "Trouble.Busy", "Trouble.Denied", "Trouble.Many", "Trouble.Odd"]
+priv fn sorted(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    out.sort()
+    out
+}
+
 test "a rival passes calls through untouched when there is no plan" {
     provide { Plot.Live } {
         assert load_under([]) == ("body of /a", ["load"])
         let calls = Plot.calls()
         assert calls.len() == 1 && calls[0].op == "Store.load" && calls[0].hit is .None
-        assert calls[0].moves.refuse == ["Missing", "Trouble.Busy", "Trouble.Denied", "Trouble.Odd", "Trouble.Many"]
+        assert sorted(calls[0].moves.refuse) == ALL_TROUBLE
     }
 }
 
@@ -232,8 +240,10 @@ test "a name no call can report is pointed out" {
     provide { Plot.Live } {
         for r in [assault("a", .{ honest: ["Mising"] }) { twice() }, assault("b", .{ skip: ["Mising"] }) { twice() }] {
             assert !r.survived() && r.attacks == 0
-            assert r.render().contains("no call in the untouched run can report \"Mising\", which `honest` or `skip` lists. Its calls can report: Store.load (Missing Trouble.Busy Trouble.Denied Trouble.Odd Trouble.Many)\n")
             assert r.offered.len() == 1
+            assert r.render().contains("no call in the untouched run can report \"Mising\", which `honest` or `skip` lists. Its calls can report: ${r.offered[0]}\n")
+            assert r.offered[0].starts_with("Store.load (") && r.offered[0].ends_with(")")
+            assert sorted(r.offered[0].replace("Store.load (", "").replace(")", "").split(" ")) == ALL_TROUBLE
         }
         let quiet = assault("quiet", .{ skip: ["Mising"] }) { let _ = Plot.order("A.a", Moves { repeat: true }); .None }
         assert quiet.render().contains("None of its calls can report anything")
