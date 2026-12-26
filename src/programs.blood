@@ -26,7 +26,10 @@ priv const HALF_TIMED_OUT: str = "half_timed_out"
 ///
 /// Provide the rivals in a second `provide` inside the fake's: `provide { std.sys.MemFs, Encoder } { provide {
 /// Foe.Fs, Foe.Process } { .. } }`. In the same one, whatever the order, the fake's writes go through the file rival
-/// and are attacked as if your own code made them.
+/// and are attacked as if your own code made them. A crash halfway then leaves no part of the file, though the
+/// report says so, because the rival stops those writes too.
+///
+/// A relative `path` is used as it is: `cmd.cwd` isn't looked at.
 pub fn run_writing(cmd: std.sys.Command, path: str, bytes: [u8]) -> std.sys.Output needs { Plot, std.sys.Fs } fails { std.sys.IoError } {
     let halfway: Vec<str> = if cmd.timeout_ns > 0 { [HALF_EXIT, HALF_KILLED, HALF_TIMED_OUT] } else { [HALF_EXIT, HALF_KILLED] }
     let moves = if bytes.is_empty() { Moves {} } else { Moves { twist: halfway.clone(), left: 1 } }
@@ -52,7 +55,6 @@ pub fn run_writing(cmd: std.sys.Command, path: str, bytes: [u8]) -> std.sys.Outp
 
 /// Whether the program under test has crashed and not been started again.
 priv fn is_dead() -> bool needs { Plot } {
-    if Plot.truced() { return false }
     let dead = false
     for c in Plot.past([]) { dead = !restarts(c) && (dead || (c.hit is .Some(p) && p.attack is .Crash)) }
     dead

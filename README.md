@@ -575,7 +575,8 @@ crip: movie: 3 calls, 10 attacks, 3 broke it
   command has a time limit, it can also run out of time there (`half_timed_out`). The last attack above is your own
   program crashing at that moment.
 - Provide the rivals in a second `provide` inside, as here. In the same one, whatever the order, the fake's own
-  writes count as your program's and are attacked too.
+  writes count as your program's and are attacked too. A crash halfway then leaves no part of the file, though the
+  report says so.
 - `std.sys.which` finds a program on `MemFs` if there is a file by that name on the `PATH`. `MemFs` keeps no
   permissions, so code that checks them itself finds nothing that can be run. Put a layer over it that says so,
   for each look your code uses:
